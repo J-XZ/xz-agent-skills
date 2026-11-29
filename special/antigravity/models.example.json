@@ -1,0 +1,8 @@
+{
+  "worker": {
+    "model": "<provider/cheap-model#variant>"
+  },
+  "reviewer": {
+    "model": "<provider/mid-model#variant>"
+  }
+}

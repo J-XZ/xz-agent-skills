@@ -1,17 +1,21 @@
 #!/usr/bin/env python3
-"""Stdio MCP server wrapping the local OpenCode v2 CLI for Antigravity."""
+"""Stdio MCP server wrapping the local OpenCode v2 CLI with event-driven completion notifications."""
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -24,6 +28,25 @@ MAX_TEXT_CHARS = 12000
 MAX_STDERR_CHARS = 4000
 LOG_RETENTION_SECONDS = 24 * 3600
 MAX_LOG_DIRS = 100
+OUTCOME_RE = re.compile(
+    r"^\s*(?:STATUS|VERDICT)\s*:\s*(DONE|BLOCKED|NO_CHANGE|APPROVED|CHANGES_REQUIRED)\b",
+    re.IGNORECASE | re.MULTILINE,
+)
+PROJECT_MODELS_RELPATH = Path(".agents") / "xz-agent-skills-models.json"
+
+
+def _resolve_runtime_root() -> Path:
+    override = os.environ.get("XZ_OPENCODE_MCP_RUNTIME_DIR", "").strip()
+    if override:
+        return Path(override).expanduser().resolve()
+    uid = os.getuid() if hasattr(os, "getuid") else "user"
+    base = Path("/tmp") if Path("/tmp").is_dir() else Path(tempfile.gettempdir())
+    return base / f"xz-opencode-mcp-{uid}"
+
+
+LOG_ROOT = _resolve_runtime_root()
+NOTIFY_SOCK = LOG_ROOT / f"notify-{os.getpid()}.sock"
+WAIT_SCRIPT = Path(__file__).resolve().parent / "wait_job.py"
 
 
 @dataclass
@@ -34,40 +57,115 @@ class Job:
     model: str
     agent: str | None
     requested_session_id: str | None
-    handoff_file: str | None
-    prompt: str
     events_path: Path
     stderr_path: Path
     stdout_fh: Any
     stderr_fh: Any
     process: subprocess.Popen[bytes]
     started_at: float
-    git_baseline: set[str] | None = None
+    model_source: str = "arg"
+    models_config_path: str | None = None
+    git_baseline: dict[str, Any] | None = None
     finished_at: float | None = None
     exit_code: int | None = None
     status: str = "running"
     stopped_by_user: bool = False
-    cached_summary: dict[str, Any] = field(default_factory=dict)
+    waiters: list[socket.socket] = field(default_factory=list)
 
 
 JOBS: dict[str, Job] = {}
-LOG_ROOT = Path(tempfile.gettempdir()) / f"xz-opencode-mcp-{os.getuid() if hasattr(os, 'getuid') else 'user'}"
+JOBS_LOCK = threading.RLock()
+STDOUT_LOCK = threading.Lock()
+NOTIFY_SERVER_SOCK: socket.socket | None = None
+SERVER_STOPPING = threading.Event()
 
 
-def _git_status_lines(workdir: str) -> set[str] | None:
+def _path_fingerprint(path: Path) -> str:
     try:
-        res = subprocess.run(
-            ["git", "-C", workdir, "status", "--porcelain"],
+        if path.is_symlink():
+            return f"symlink:{os.readlink(path)}"
+        if path.is_dir():
+            return "dir"
+        if not path.is_file():
+            return "missing"
+        digest = hashlib.sha256()
+        with path.open("rb") as fh:
+            for chunk in iter(lambda: fh.read(65536), b""):
+                digest.update(chunk)
+        return f"file:{digest.hexdigest()}"
+    except OSError as exc:
+        return f"error:{exc.errno}"
+
+
+def _run_git(workdir: str, *git_args: str, timeout: int = 10) -> subprocess.CompletedProcess[bytes] | None:
+    try:
+        return subprocess.run(
+            ["git", "-C", workdir, *git_args],
             capture_output=True,
-            text=True,
-            timeout=5,
+            timeout=timeout,
             check=False,
         )
     except (OSError, subprocess.SubprocessError):
         return None
-    if res.returncode != 0:
+
+
+def _parse_porcelain_z(raw: bytes) -> dict[str, str]:
+    entries: dict[str, str] = {}
+    tokens = raw.split(b"\x00")
+    idx = 0
+    while idx < len(tokens):
+        token = tokens[idx]
+        idx += 1
+        if len(token) < 4:
+            continue
+        status_xy = token[:2].decode("utf-8", errors="replace")
+        entries[token[3:].decode("utf-8", errors="surrogateescape")] = status_xy
+        if "R" in status_xy or "C" in status_xy:
+            idx += 1
+    return entries
+
+
+def _capture_workdir_snapshot(workdir: str) -> dict[str, Any] | None:
+    inside = _run_git(workdir, "rev-parse", "--is-inside-work-tree", timeout=5)
+    if inside is None or inside.returncode != 0 or inside.stdout.strip() != b"true":
         return None
-    return {line for line in res.stdout.splitlines() if line.strip()}
+    status_res = _run_git(workdir, "status", "--porcelain=v1", "-z", "--untracked-files=all")
+    head_res = _run_git(workdir, "rev-parse", "--verify", "HEAD", timeout=5)
+    staged_res = _run_git(workdir, "diff", "--cached", "--binary")
+    if status_res is None or status_res.returncode != 0 or head_res is None or staged_res is None:
+        return None
+
+    root = Path(workdir)
+    files = {
+        rel_path: (status_xy, _path_fingerprint(root / rel_path))
+        for rel_path, status_xy in _parse_porcelain_z(status_res.stdout).items()
+    }
+    head = head_res.stdout.decode("utf-8", errors="replace").strip() if head_res.returncode == 0 else None
+    staged_hash = hashlib.sha256(staged_res.stdout).hexdigest() if staged_res.returncode == 0 else None
+    return {"head": head, "staged_diff_hash": staged_hash, "files": files}
+
+
+def _diff_workdir_snapshots(before: dict[str, Any], after: dict[str, Any]) -> list[str]:
+    changes: list[str] = []
+    if before.get("head") != after.get("head"):
+        changes.append(f"HEAD {before.get('head')} -> {after.get('head')}")
+    if before.get("staged_diff_hash") != after.get("staged_diff_hash"):
+        changes.append("INDEX staged changes modified")
+
+    before_files: dict[str, tuple[str, str]] = before.get("files", {})
+    after_files: dict[str, tuple[str, str]] = after.get("files", {})
+    for rel_path in sorted(set(before_files) | set(after_files)):
+        b_entry = before_files.get(rel_path)
+        a_entry = after_files.get(rel_path)
+        if b_entry == a_entry:
+            continue
+        if a_entry is None:
+            changes.append(f"CLEARED {rel_path}")
+        elif b_entry is None:
+            changes.append(f"{a_entry[0]} {rel_path}")
+        else:
+            changes.append(f"{a_entry[0]} {rel_path} (content modified)")
+    return changes
 
 
 def _find_first_key(obj: Any, keys: tuple[str, ...], depth: int = 0) -> str | None:
@@ -94,6 +192,10 @@ def _tail_text(text: str, limit: int) -> tuple[str, bool]:
     if len(text) <= limit:
         return text, False
     return text[-limit:], True
+
+
+def _format_error(err_val: Any) -> str:
+    return json.dumps(err_val, ensure_ascii=False) if isinstance(err_val, dict) else str(err_val)
 
 
 def _parse_events(events_path: Path, stderr_path: Path) -> dict[str, Any]:
@@ -154,10 +256,9 @@ def _parse_events(events_path: Path, stderr_path: Path) -> dict[str, Any]:
                 elif ev_type == "error":
                     err_val = event.get("error") or event.get("message")
                     if err_val:
-                        errors.append(json.dumps(err_val, ensure_ascii=False) if isinstance(err_val, dict) else str(err_val))
+                        errors.append(_format_error(err_val))
                 elif isinstance(event.get("error"), (str, dict)):
-                    err_val = event["error"]
-                    errors.append(json.dumps(err_val, ensure_ascii=False) if isinstance(err_val, dict) else str(err_val))
+                    errors.append(_format_error(event["error"]))
 
     if parts_by_id:
         assistant_text = "\n".join(parts_by_id[pid] for pid in part_order if parts_by_id.get(pid))
@@ -166,10 +267,7 @@ def _parse_events(events_path: Path, stderr_path: Path) -> dict[str, Any]:
     else:
         assistant_text = "\n".join(raw_lines)
 
-    stderr_text = ""
-    if stderr_path.is_file():
-        stderr_text = stderr_path.read_text(encoding="utf-8", errors="replace").strip()
-
+    stderr_text = stderr_path.read_text(encoding="utf-8", errors="replace").strip() if stderr_path.is_file() else ""
     assistant_text, text_truncated = _tail_text(assistant_text.strip(), MAX_TEXT_CHARS)
     stderr_tail, stderr_truncated = _tail_text(stderr_text, MAX_STDERR_CHARS)
 
@@ -196,39 +294,176 @@ def _close_job_files(job: Job) -> None:
     job.stderr_fh = None
 
 
-OUTCOME_RE = re.compile(r"^\s*(?:STATUS|VERDICT)\s*:\s*(DONE|BLOCKED|NO_CHANGE|APPROVED|CHANGES_REQUIRED)\b", re.IGNORECASE | re.MULTILINE)
+def _send_and_close_waiter(conn: socket.socket, message: str) -> None:
+    try:
+        conn.sendall((message + "\n").encode("utf-8"))
+    except OSError:
+        pass
+    try:
+        conn.close()
+    except OSError:
+        pass
+
+
+def _notify_job_waiters(job: Job, message: str | None = None) -> None:
+    with JOBS_LOCK:
+        waiters = list(job.waiters)
+        job.waiters.clear()
+        if message:
+            payload = message
+        elif SERVER_STOPPING.is_set():
+            payload = "SERVER_SHUTDOWN"
+        else:
+            payload = f"{job.status} {job.exit_code if job.exit_code is not None else -1}"
+    for conn in waiters:
+        _send_and_close_waiter(conn, payload)
+
+
+def _finalize_job_if_exited(job: Job, rc: int | None = None) -> None:
+    should_notify = False
+    with JOBS_LOCK:
+        if job.status == "running":
+            polled = job.process.poll() if rc is None else rc
+            if polled is not None:
+                job.exit_code = polled
+                job.finished_at = time.time()
+                _close_job_files(job)
+                job.status = "stopped" if job.stopped_by_user else ("completed" if polled == 0 else "failed")
+                should_notify = True
+    if should_notify:
+        _notify_job_waiters(job)
+
+
+def _watch_job(job: Job) -> None:
+    try:
+        rc = job.process.wait()
+    except OSError:
+        rc = -1
+    _finalize_job_if_exited(job, rc=rc)
+
+
+def _handle_waiter_conn(conn: socket.socket) -> None:
+    try:
+        conn.settimeout(5.0)
+        chunks: list[bytes] = []
+        while True:
+            data = conn.recv(256)
+            if not data:
+                break
+            chunks.append(data)
+            if b"\n" in data or sum(len(c) for c in chunks) > 256:
+                break
+        job_id = b"".join(chunks).decode("utf-8", errors="replace").strip()
+        conn.settimeout(None)
+    except OSError:
+        try:
+            conn.close()
+        except OSError:
+            pass
+        return
+
+    with JOBS_LOCK:
+        job = JOBS.get(job_id)
+        if job is None:
+            _send_and_close_waiter(conn, f"UNKNOWN {job_id}")
+            return
+        _finalize_job_if_exited(job)
+        if job.status != "running":
+            _send_and_close_waiter(conn, f"{job.status} {job.exit_code if job.exit_code is not None else -1}")
+            return
+        job.waiters.append(conn)
+
+
+def _notify_accept_loop(srv: socket.socket) -> None:
+    while not SERVER_STOPPING.is_set():
+        try:
+            conn, _ = srv.accept()
+        except OSError:
+            break
+        threading.Thread(target=_handle_waiter_conn, args=(conn,), daemon=True).start()
+
+
+def _start_notify_server() -> None:
+    global NOTIFY_SERVER_SOCK
+    LOG_ROOT.mkdir(parents=True, exist_ok=True, mode=0o700)
+    try:
+        if NOTIFY_SOCK.exists() or NOTIFY_SOCK.is_symlink():
+            NOTIFY_SOCK.unlink()
+    except OSError:
+        pass
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        srv.bind(str(NOTIFY_SOCK))
+        os.chmod(NOTIFY_SOCK, 0o600)
+        srv.listen(32)
+    except OSError:
+        srv.close()
+        return
+    NOTIFY_SERVER_SOCK = srv
+    threading.Thread(target=_notify_accept_loop, args=(srv,), daemon=True).start()
+
+
+def _stop_notify_server() -> None:
+    global NOTIFY_SERVER_SOCK
+    SERVER_STOPPING.set()
+    srv, NOTIFY_SERVER_SOCK = NOTIFY_SERVER_SOCK, None
+    if srv is not None:
+        try:
+            srv.close()
+        except OSError:
+            pass
+    try:
+        if NOTIFY_SOCK.exists() or NOTIFY_SOCK.is_symlink():
+            NOTIFY_SOCK.unlink()
+    except OSError:
+        pass
 
 
 def _detect_outcome(assistant_text: str) -> str | None:
     matches = OUTCOME_RE.findall(assistant_text)
-    if not matches:
+    return matches[-1].upper() if matches else None
+
+
+def _wait_command_for(job_id: str) -> str | None:
+    if NOTIFY_SERVER_SOCK is None or not WAIT_SCRIPT.is_file():
         return None
-    return matches[-1].upper()
+    return (
+        f"{shlex.quote(sys.executable)} "
+        f"{shlex.quote(str(WAIT_SCRIPT))} "
+        f"{shlex.quote(job_id)} "
+        f"--socket {shlex.quote(str(NOTIFY_SOCK))}"
+    )
 
 
 def _refresh_job(job: Job) -> dict[str, Any]:
-    if job.status == "running":
-        rc = job.process.poll()
-        if rc is not None:
-            job.exit_code = rc
-            job.finished_at = time.time()
-            _close_job_files(job)
-            if job.stopped_by_user:
-                job.status = "stopped"
-            elif rc == 0:
-                job.status = "completed"
-            else:
-                job.status = "failed"
+    _finalize_job_if_exited(job)
+
+    with JOBS_LOCK:
+        status = job.status
+        exit_code = job.exit_code
+        finished_at = job.finished_at
+        started_at = job.started_at
+        git_baseline = job.git_baseline
 
     parsed = _parse_events(job.events_path, job.stderr_path)
-    session_id = parsed["session_id"] or job.requested_session_id
-    elapsed = round((job.finished_at or time.time()) - job.started_at, 2)
-    detected_outcome = _detect_outcome(parsed["assistant_text"])
+    now_or_end = finished_at or time.time()
+    last_output_age: float | None = None
+    try:
+        mtimes = [
+            p.stat().st_mtime
+            for p in (job.events_path, job.stderr_path)
+            if p.is_file() and p.stat().st_size > 0
+        ]
+        if mtimes:
+            last_output_age = round(max(0.0, now_or_end - max(mtimes)), 2)
+    except OSError:
+        pass
 
+    detected_outcome = _detect_outcome(parsed["assistant_text"])
     attention_reasons: list[str] = []
-    if job.status == "running":
+    if status == "running":
         attention_reasons.append("job_running")
-    if job.status == "failed" or (job.exit_code is not None and job.exit_code != 0):
+    if status == "failed" or (exit_code is not None and exit_code != 0):
         attention_reasons.append("process_failed")
     if parsed["errors"]:
         attention_reasons.append("runtime_errors")
@@ -236,7 +471,7 @@ def _refresh_job(job: Job) -> dict[str, Any]:
         attention_reasons.append("reported_blocked")
     elif detected_outcome == "CHANGES_REQUIRED":
         attention_reasons.append("review_changes_required")
-    elif job.status == "completed":
+    elif status == "completed":
         if not parsed["assistant_text"]:
             attention_reasons.append("empty_assistant_reply")
         elif detected_outcome is None:
@@ -244,19 +479,24 @@ def _refresh_job(job: Job) -> dict[str, Any]:
 
     payload: dict[str, Any] = {
         "job_id": job.job_id,
-        "status": job.status,
+        "status": status,
         "role": job.role,
         "workdir": job.workdir,
         "model_requested": job.model,
+        "model_source": job.model_source,
+        "models_config_path": job.models_config_path,
         "model_reported": parsed["model_reported"],
         "agent": job.agent,
-        "session_id": session_id,
-        "exit_code": job.exit_code,
-        "elapsed_seconds": elapsed,
+        "session_id": parsed["session_id"] or job.requested_session_id,
+        "exit_code": exit_code,
+        "elapsed_seconds": round(now_or_end - started_at, 2),
+        "last_output_age_seconds": last_output_age,
         "event_count": parsed["event_count"],
         "detected_outcome": detected_outcome,
         "needs_attention": False,
         "attention_reasons": attention_reasons,
+        "notify_socket": str(NOTIFY_SOCK) if NOTIFY_SERVER_SOCK is not None else None,
+        "wait_command": _wait_command_for(job.job_id),
         "assistant_text": parsed["assistant_text"],
         "assistant_text_truncated": parsed["assistant_text_truncated"],
         "errors": parsed["errors"],
@@ -266,16 +506,18 @@ def _refresh_job(job: Job) -> dict[str, Any]:
         "stderr_path": str(job.stderr_path),
     }
 
-    if job.role == "reviewer" and job.status != "running" and job.git_baseline is not None:
-        after = _git_status_lines(job.workdir)
-        if after is not None:
-            new_changes = sorted(after - job.git_baseline)
+    if job.role == "reviewer" and status != "running":
+        after = _capture_workdir_snapshot(job.workdir) if git_baseline is not None else None
+        if git_baseline is not None and after is not None:
+            new_changes = _diff_workdir_snapshots(git_baseline, after)
+            payload["review_write_check_available"] = True
             payload["workdir_changes_during_review"] = new_changes
             if new_changes:
                 attention_reasons.append("reviewer_modified_workdir")
+        else:
+            payload["review_write_check_available"] = False
 
     payload["needs_attention"] = bool(attention_reasons)
-    job.cached_summary = payload
     return payload
 
 
@@ -287,6 +529,53 @@ def _wait_job(job: Job, wait_seconds: float) -> dict[str, Any]:
         except subprocess.TimeoutExpired:
             pass
     return _refresh_job(job)
+
+
+def _optional_nonempty_str(args: dict[str, Any], key: str) -> tuple[str | None, str | None]:
+    val = args.get(key)
+    if val is None:
+        return None, None
+    if not isinstance(val, str) or not val.strip():
+        return None, f"{key} must be a non-empty string when provided"
+    return val.strip(), None
+
+
+def _find_project_models_config(workdir: Path) -> Path | None:
+    for current in (workdir, *workdir.parents):
+        candidate = current / PROJECT_MODELS_RELPATH
+        if candidate.is_file():
+            return candidate
+        if (current / ".git").exists():
+            break
+    return None
+
+
+def _load_role_defaults(workdir: Path, role: str) -> tuple[str | None, str | None, Path | None, str | None]:
+    config_path = _find_project_models_config(workdir)
+    if config_path is None:
+        expected = workdir / PROJECT_MODELS_RELPATH
+        return None, None, None, f"model is not provided and project models config was not found (expected {expected})"
+    try:
+        data = json.loads(config_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        return None, None, config_path, f"failed to read project models config ({config_path}): {exc}"
+    if not isinstance(data, dict):
+        return None, None, config_path, f"project models config must be a JSON object: {config_path}"
+    role_cfg = data.get(role)
+    if not isinstance(role_cfg, dict):
+        return None, None, config_path, f"missing '{role}' object in project models config: {config_path}"
+    model = role_cfg.get("model")
+    if not isinstance(model, str) or not model.strip() or "/" not in model.strip():
+        return (
+            None,
+            None,
+            config_path,
+            f"invalid '{role}.model' in {config_path} (expected provider/model or provider/model#variant)",
+        )
+    agent, err = _optional_nonempty_str(role_cfg, "agent")
+    if err:
+        return None, None, config_path, f"invalid '{role}.agent' in {config_path} (expected non-empty string)"
+    return model.strip(), agent, config_path, None
 
 
 def _resolve_opencode_bin(configured: str) -> str:
@@ -311,11 +600,11 @@ def _handle_opencode_run(args: dict[str, Any], opencode_bin: str) -> tuple[dict[
     if not workdir_path.is_dir():
         return {"error": f"workdir does not exist or is not a directory: {workdir}"}, True
 
-    handoff_file = args.get("handoff_file")
+    handoff_file, err = _optional_nonempty_str(args, "handoff_file")
+    if err:
+        return {"error": err}, True
     handoff_resolved: str | None = None
     if handoff_file is not None:
-        if not isinstance(handoff_file, str) or not handoff_file.strip():
-            return {"error": "handoff_file must be a non-empty file path when provided"}, True
         hp = Path(handoff_file).expanduser().resolve()
         if not hp.is_file():
             return {"error": f"handoff_file does not exist: {handoff_file}"}, True
@@ -327,27 +616,35 @@ def _handle_opencode_run(args: dict[str, Any], opencode_bin: str) -> tuple[dict[
     if not isinstance(prompt, str) or (not prompt.strip() and not handoff_resolved):
         return {"error": "either handoff_file or a non-empty prompt is required"}, True
 
-    model = args.get("model")
-    if not isinstance(model, str) or not model.strip():
-        return {"error": "model is required (expected provider/model or provider/model#variant)"}, True
-    model = model.strip()
-    if "/" not in model:
-        return {"error": f"invalid model format (expected provider/model or provider/model#variant): {model}"}, True
+    agent, err = _optional_nonempty_str(args, "agent")
+    if err:
+        return {"error": err}, True
 
-    agent = args.get("agent")
-    if agent is not None:
-        if not isinstance(agent, str) or not agent.strip():
-            return {"error": "agent must be a non-empty string when provided"}, True
-        agent = agent.strip()
+    session_id, err = _optional_nonempty_str(args, "session_id")
+    if err:
+        return {"error": err}, True
 
-    session_id = args.get("session_id")
-    if session_id is not None:
-        if not isinstance(session_id, str) or not session_id.strip():
-            return {"error": "session_id must be a non-empty string when provided"}, True
-        session_id = session_id.strip()
+    raw_model, err = _optional_nonempty_str(args, "model")
+    if err:
+        return {"error": err}, True
+    model_source = "arg"
+    models_config_path: str | None = None
+    if raw_model is not None:
+        if "/" not in raw_model:
+            return {"error": f"invalid model format (expected provider/model or provider/model#variant): {raw_model}"}, True
+        model = raw_model
+    else:
+        cfg_model, cfg_agent, cfg_path, cfg_err = _load_role_defaults(workdir_path, role)
+        if cfg_err is not None or cfg_model is None:
+            return {"error": cfg_err or "failed to resolve model from project config"}, True
+        model = cfg_model
+        if agent is None and cfg_agent is not None:
+            agent = cfg_agent
+        model_source = "project_config"
+        models_config_path = str(cfg_path) if cfg_path is not None else None
 
     archived = bool(args.get("archived", False))
-    wait_seconds = float(args.get("wait_seconds", 0.0))
+    wait_seconds = float(args.get("wait_seconds", 25.0))
 
     try:
         bin_path = _resolve_opencode_bin(opencode_bin)
@@ -373,7 +670,7 @@ def _handle_opencode_run(args: dict[str, Any], opencode_bin: str) -> tuple[dict[
     if prompt:
         cmd.append(prompt)
 
-    git_baseline = _git_status_lines(str(workdir_path)) if role == "reviewer" else None
+    git_baseline = _capture_workdir_snapshot(str(workdir_path)) if role == "reviewer" else None
 
     stdout_fh = events_path.open("wb")
     stderr_fh = stderr_path.open("wb")
@@ -398,28 +695,38 @@ def _handle_opencode_run(args: dict[str, Any], opencode_bin: str) -> tuple[dict[
         model=model,
         agent=agent,
         requested_session_id=session_id,
-        handoff_file=handoff_resolved,
-        prompt=prompt,
         events_path=events_path,
         stderr_path=stderr_path,
         stdout_fh=stdout_fh,
         stderr_fh=stderr_fh,
         process=proc,
         started_at=time.time(),
+        model_source=model_source,
+        models_config_path=models_config_path,
         git_baseline=git_baseline,
     )
-    JOBS[job_id] = job
+    with JOBS_LOCK:
+        JOBS[job_id] = job
+    threading.Thread(target=_watch_job, args=(job,), daemon=True).start()
+
     result = _wait_job(job, wait_seconds)
-    is_error = result["status"] == "failed"
-    return result, is_error
+    return result, result["status"] == "failed"
+
+
+def _get_job(args: dict[str, Any]) -> tuple[Job | None, dict[str, Any] | None]:
+    job_id = args.get("job_id")
+    with JOBS_LOCK:
+        job = JOBS.get(job_id) if isinstance(job_id, str) else None
+    if job is None:
+        return None, {"error": f"Unknown job_id: {job_id}"}
+    return job, None
 
 
 def _handle_opencode_status(args: dict[str, Any]) -> tuple[dict[str, Any], bool]:
-    job_id = args.get("job_id")
-    if not isinstance(job_id, str) or job_id not in JOBS:
-        return {"error": f"Unknown job_id: {job_id}"}, True
-    wait_seconds = float(args.get("wait_seconds", 0.0))
-    result = _wait_job(JOBS[job_id], wait_seconds)
+    job, err = _get_job(args)
+    if err or job is None:
+        return err or {"error": "Unknown job_id"}, True
+    result = _wait_job(job, float(args.get("wait_seconds", 0.0)))
     return result, result["status"] == "failed"
 
 
@@ -429,75 +736,89 @@ def _prune_old_logs() -> None:
     now = time.time()
     entries: list[tuple[float, Path]] = []
     for child in LOG_ROOT.iterdir():
+        if child.name.startswith("notify-") and child.name.endswith(".sock"):
+            pid_str = child.name[len("notify-") : -len(".sock")]
+            if pid_str.isdigit() and int(pid_str) != os.getpid():
+                try:
+                    os.kill(int(pid_str), 0)
+                except ProcessLookupError:
+                    try:
+                        child.unlink()
+                    except OSError:
+                        pass
+                except PermissionError:
+                    pass
+            continue
         if not child.is_dir():
             continue
         try:
-            mtime = child.stat().st_mtime
+            entries.append((child.stat().st_mtime, child))
         except OSError:
             continue
-        entries.append((mtime, child))
     entries.sort(key=lambda item: item[0], reverse=True)
     for idx, (mtime, child) in enumerate(entries):
         if idx >= MAX_LOG_DIRS or (now - mtime) > LOG_RETENTION_SECONDS:
             shutil.rmtree(child, ignore_errors=True)
 
 
-def _terminate_job_process(job: Job) -> None:
-    if job.process.poll() is None:
+def _signal_process_group(proc: subprocess.Popen[bytes], sig: int) -> None:
+    try:
+        os.killpg(os.getpgid(proc.pid), sig)
+    except OSError:
+        proc.kill() if sig == signal.SIGKILL else proc.terminate()
+
+
+def _terminate_job_process(job: Job, notify_message: str | None = None) -> None:
+    with JOBS_LOCK:
         job.stopped_by_user = True
-        try:
-            pgid = os.getpgid(job.process.pid)
-            os.killpg(pgid, signal.SIGTERM)
-        except OSError:
-            job.process.terminate()
+    if job.process.poll() is None:
+        _signal_process_group(job.process, signal.SIGTERM)
         try:
             job.process.wait(timeout=3.0)
         except subprocess.TimeoutExpired:
-            try:
-                pgid = os.getpgid(job.process.pid)
-                os.killpg(pgid, signal.SIGKILL)
-            except OSError:
-                job.process.kill()
+            _signal_process_group(job.process, signal.SIGKILL)
             try:
                 job.process.wait(timeout=2.0)
             except subprocess.TimeoutExpired:
                 pass
-    _close_job_files(job)
+    _finalize_job_if_exited(job)
+    _notify_job_waiters(job, message=notify_message)
 
 
 def _cleanup_all_jobs() -> None:
-    for job in list(JOBS.values()):
-        _terminate_job_process(job)
+    with JOBS_LOCK:
+        jobs = list(JOBS.values())
+    for job in jobs:
+        _terminate_job_process(job, notify_message="SERVER_SHUTDOWN")
 
 
 def _handle_opencode_stop(args: dict[str, Any]) -> tuple[dict[str, Any], bool]:
-    job_id = args.get("job_id")
-    if not isinstance(job_id, str) or job_id not in JOBS:
-        return {"error": f"Unknown job_id: {job_id}"}, True
-    job = JOBS[job_id]
+    job, err = _get_job(args)
+    if err or job is None:
+        return err or {"error": "Unknown job_id"}, True
     _refresh_job(job)
     if job.status == "running":
         _terminate_job_process(job)
-    result = _refresh_job(job)
-    return result, False
+    return _refresh_job(job), False
 
 
 def _handle_opencode_list_jobs() -> tuple[dict[str, Any], bool]:
-    items = []
-    for job in JOBS.values():
-        refreshed = _refresh_job(job)
-        items.append(
-            {
-                "job_id": refreshed["job_id"],
-                "role": refreshed["role"],
-                "status": refreshed["status"],
-                "session_id": refreshed["session_id"],
-                "workdir": refreshed["workdir"],
-                "model_requested": refreshed["model_requested"],
-                "exit_code": refreshed["exit_code"],
-                "elapsed_seconds": refreshed["elapsed_seconds"],
-            }
-        )
+    with JOBS_LOCK:
+        jobs = list(JOBS.values())
+    summary_keys = (
+        "job_id",
+        "role",
+        "status",
+        "session_id",
+        "workdir",
+        "model_requested",
+        "exit_code",
+        "elapsed_seconds",
+        "last_output_age_seconds",
+        "event_count",
+        "wait_command",
+    )
+    items = [{k: refreshed[k] for k in summary_keys} for refreshed in (_refresh_job(j) for j in jobs)]
     return {"jobs": items}, False
 
 
@@ -505,8 +826,9 @@ TOOLS = [
     {
         "name": "opencode_run",
         "description": (
-            "Start an OpenCode v2 worker or reviewer job asynchronously in the host environment outside the terminal sandbox. "
-            "Returns status='running' with job_id immediately by default (wait_seconds=0), or waits up to wait_seconds (max 45s)."
+            "Run an OpenCode v2 worker or reviewer job in the host environment outside the terminal sandbox. "
+            "Waits up to wait_seconds (default 25s, max 45s) so short tasks return immediately; longer tasks continue "
+            "in the background and return status='running', job_id, and wait_command for event-driven wakeup."
         ),
         "inputSchema": {
             "type": "object",
@@ -530,7 +852,7 @@ TOOLS = [
                 },
                 "model": {
                     "type": "string",
-                    "description": "Required model in provider/model or provider/model#variant format.",
+                    "description": "Optional model override in provider/model or provider/model#variant format. When omitted, resolved from <project>/.agents/xz-agent-skills-models.json.",
                 },
                 "agent": {
                     "type": "string",
@@ -546,25 +868,22 @@ TOOLS = [
                 },
                 "wait_seconds": {
                     "type": "number",
-                    "description": "Optional bounded wait in seconds (0-45, default 0 for immediate async return).",
+                    "description": "Bounded wait in seconds (0-45, default 25) before returning running status.",
                 },
             },
-            "required": ["role", "workdir", "model"],
+            "required": ["role", "workdir"],
         },
     },
     {
         "name": "opencode_status",
-        "description": "Check an OpenCode job immediately (default wait_seconds=0) or wait up to wait_seconds (max 45s) and return its status, session_id, summary, and logs.",
+        "description": "Inspect an OpenCode job immediately (default wait_seconds=0) or wait up to wait_seconds (max 45s) and return status, progress, summary, and logs.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "job_id": {
-                    "type": "string",
-                    "description": "Job ID returned by opencode_run.",
-                },
+                "job_id": {"type": "string", "description": "Job ID returned by opencode_run."},
                 "wait_seconds": {
                     "type": "number",
-                    "description": "Optional bounded wait in seconds (0-45, default 0).",
+                    "description": "Optional bounded wait in seconds (0-45, default 0 for instant non-intrusive inspection).",
                 },
             },
             "required": ["job_id"],
@@ -575,29 +894,23 @@ TOOLS = [
         "description": "Terminate a running OpenCode job and its child process group.",
         "inputSchema": {
             "type": "object",
-            "properties": {
-                "job_id": {
-                    "type": "string",
-                    "description": "Job ID returned by opencode_run.",
-                }
-            },
+            "properties": {"job_id": {"type": "string", "description": "Job ID returned by opencode_run."}},
             "required": ["job_id"],
         },
     },
     {
         "name": "opencode_list_jobs",
         "description": "List all OpenCode jobs started in this MCP server session with their status and session_id.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {},
-        },
+        "inputSchema": {"type": "object", "properties": {}},
     },
 ]
 
 
 def _write_message(payload: dict[str, Any]) -> None:
-    sys.stdout.write(json.dumps(payload, ensure_ascii=False) + "\n")
-    sys.stdout.flush()
+    encoded = json.dumps(payload, ensure_ascii=False) + "\n"
+    with STDOUT_LOCK:
+        sys.stdout.write(encoded)
+        sys.stdout.flush()
 
 
 def _error_response(req_id: Any, code: int, message: str) -> dict[str, Any]:
@@ -609,10 +922,7 @@ def _handle_request(msg: dict[str, Any], opencode_bin: str) -> dict[str, Any] | 
     method = msg.get("method")
     params = msg.get("params") or {}
 
-    if method == "notifications/initialized" or method == "notifications/cancelled":
-        return None
-
-    if req_id is None:
+    if method in ("notifications/initialized", "notifications/cancelled") or req_id is None:
         return None
 
     if method == "initialize":
@@ -624,7 +934,7 @@ def _handle_request(msg: dict[str, Any], opencode_bin: str) -> dict[str, Any] | 
             "result": {
                 "protocolVersion": negotiated,
                 "capabilities": {"tools": {"listChanged": False}},
-                "serverInfo": {"name": "xz-agent-skills-opencode", "version": "0.1.0"},
+                "serverInfo": {"name": "xz-agent-skills-opencode", "version": "0.2.0"},
             },
         }
 
@@ -664,18 +974,16 @@ def _handle_request(msg: dict[str, Any], opencode_bin: str) -> dict[str, Any] | 
 
 
 def _ensure_standard_paths() -> None:
-    current = os.environ.get("PATH", "")
-    parts = [p for p in current.split(os.pathsep) if p]
+    parts = [p for p in os.environ.get("PATH", "").split(os.pathsep) if p]
     home = Path.home()
-    extra_dirs = (
+    for extra in (
         str(home / ".opencode" / "bin"),
         str(home / ".local" / "bin"),
         str(home / ".bun" / "bin"),
         str(home / ".cargo" / "bin"),
         "/opt/homebrew/bin",
         "/usr/local/bin",
-    )
-    for extra in extra_dirs:
+    ):
         if os.path.isdir(extra) and extra not in parts:
             parts.append(extra)
     os.environ["PATH"] = os.pathsep.join(parts)
@@ -684,6 +992,7 @@ def _ensure_standard_paths() -> None:
 def main() -> int:
     _ensure_standard_paths()
     _prune_old_logs()
+    _start_notify_server()
     parser = argparse.ArgumentParser(description="OpenCode Stdio MCP Server")
     parser.add_argument("--opencode-bin", default=os.environ.get("OPENCODE_BIN", "opencode"))
     parsed = parser.parse_args()
@@ -693,6 +1002,18 @@ def main() -> int:
 
     signal.signal(signal.SIGTERM, _on_signal)
     signal.signal(signal.SIGINT, _on_signal)
+
+    in_flight_lock = threading.Lock()
+    in_flight: set[threading.Thread] = set()
+
+    def _run_async_request(request_msg: dict[str, Any]) -> None:
+        try:
+            resp = _handle_request(request_msg, parsed.opencode_bin)
+            if resp is not None:
+                _write_message(resp)
+        finally:
+            with in_flight_lock:
+                in_flight.discard(threading.current_thread())
 
     try:
         for raw_line in sys.stdin:
@@ -707,11 +1028,24 @@ def main() -> int:
             if not isinstance(msg, dict):
                 _write_message(_error_response(None, -32600, "Invalid Request"))
                 continue
-            response = _handle_request(msg, parsed.opencode_bin)
-            if response is not None:
-                _write_message(response)
+            if msg.get("method") == "tools/call":
+                worker = threading.Thread(target=_run_async_request, args=(msg,), daemon=True)
+                with in_flight_lock:
+                    in_flight.add(worker)
+                worker.start()
+            else:
+                response = _handle_request(msg, parsed.opencode_bin)
+                if response is not None:
+                    _write_message(response)
+
+        with in_flight_lock:
+            pending = list(in_flight)
+        for worker in pending:
+            worker.join()
     finally:
+        SERVER_STOPPING.set()
         _cleanup_all_jobs()
+        _stop_notify_server()
     return 0
 
 
