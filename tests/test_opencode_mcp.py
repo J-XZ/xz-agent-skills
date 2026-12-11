@@ -12,7 +12,7 @@ import unittest
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-MCP_DIR = REPO_ROOT / "special" / "antigravity" / "mcp"
+MCP_DIR = REPO_ROOT / "special" / "shared" / "mcp"
 MCP_SCRIPT = MCP_DIR / "opencode_mcp.py"
 WAIT_SCRIPT = MCP_DIR / "wait_job.py"
 
@@ -23,7 +23,6 @@ import wait_job  # noqa: E402
 
 FAKE_OPENCODE_SCRIPT = """#!/usr/bin/env python3
 import json
-import os
 import sys
 import time
 from pathlib import Path
@@ -89,6 +88,7 @@ class MCPClient:
         )
         self._lock = threading.Lock()
         self._responses: dict[int, dict] = {}
+        self._notifications: list[dict] = []
         self._cond = threading.Condition(self._lock)
         self._reader = threading.Thread(target=self._read_loop, daemon=True)
         self._reader.start()
@@ -104,7 +104,9 @@ class MCPClient:
                 req_id = msg.get("id")
                 if req_id is not None:
                     self._responses[req_id] = msg
-                    self._cond.notify_all()
+                else:
+                    self._notifications.append(msg)
+                self._cond.notify_all()
 
     def send(self, req_id: int, method: str, params: dict | None = None) -> None:
         assert self.proc.stdin is not None
@@ -124,11 +126,36 @@ class MCPClient:
                 self._cond.wait(timeout=remaining)
             return self._responses.pop(req_id)
 
+    def wait_notification(self, predicate, timeout: float = 10.0) -> dict:
+        deadline = time.monotonic() + timeout
+        with self._cond:
+            while True:
+                for idx, item in enumerate(self._notifications):
+                    if predicate(item):
+                        return self._notifications.pop(idx)
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("Timed out waiting for MCP notification")
+                self._cond.wait(timeout=remaining)
+
     def call_tool(self, req_id: int, name: str, arguments: dict, timeout: float = 10.0) -> dict:
         self.send(req_id, "tools/call", {"name": name, "arguments": arguments})
         resp = self.wait_response(req_id, timeout=timeout)
         text = resp["result"]["content"][0]["text"]
         return json.loads(text)
+
+    def run_and_collect(self, base_id: int, arguments: dict) -> dict:
+        started = self.call_tool(base_id, "opencode_run", arguments)
+        if "error" in started:
+            return started
+        job_id = started["job_id"]
+        if started["status"] == "running":
+            self.wait_notification(
+                lambda m: m.get("method") == "notifications/message"
+                and m.get("params", {}).get("data", {}).get("job_id") == job_id,
+                timeout=10.0,
+            )
+        return self.call_tool(base_id + 100, "opencode_status", {"job_id": job_id})
 
     def close(self) -> None:
         if self.proc.stdin and not self.proc.stdin.closed:
@@ -146,6 +173,13 @@ class MCPClient:
 
 
 class TestOpencodeMCP(unittest.TestCase):
+    def test_no_duration_assumptions_or_polling_in_mcp_sources(self) -> None:
+        mcp_src = MCP_SCRIPT.read_text(encoding="utf-8")
+        wait_src = WAIT_SCRIPT.read_text(encoding="utf-8")
+        self.assertNotIn("wait_seconds", mcp_src)
+        self.assertNotIn("MAX_WAIT_SECONDS", mcp_src)
+        self.assertNotIn("time.sleep", wait_src)
+
     def test_parse_events_and_outcome(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
@@ -185,7 +219,7 @@ class TestOpencodeMCP(unittest.TestCase):
             self.assertEqual(parsed["stderr_tail"], "stderr line")
             self.assertEqual(opencode_mcp._detect_outcome(parsed["assistant_text"]), "DONE")
 
-    def test_concurrent_requests_not_blocked_by_opencode_run(self) -> None:
+    def test_async_launch_nonblocking_control_and_stop(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
             fake_bin = write_fake_opencode(tmp_path)
@@ -196,41 +230,33 @@ class TestOpencodeMCP(unittest.TestCase):
             client = MCPClient(fake_bin, runtime_dir)
             try:
                 client.send(1, "initialize", {"protocolVersion": "2025-03-26"})
-                client.wait_response(1)
+                init_resp = client.wait_response(1)
+                self.assertIn("logging", init_resp["result"]["capabilities"])
 
-                client.send(
+                t0 = time.monotonic()
+                started = client.call_tool(
                     2,
-                    "tools/call",
+                    "opencode_run",
                     {
-                        "name": "opencode_run",
-                        "arguments": {
-                            "role": "worker",
-                            "workdir": str(workdir),
-                            "model": "test/model",
-                            "prompt": "SLEEP:3",
-                            "wait_seconds": 10,
-                        },
+                        "role": "worker",
+                        "workdir": str(workdir),
+                        "model": "test/model",
+                        "prompt": "SLEEP:3",
                     },
                 )
+                self.assertLess(time.monotonic() - t0, 1.0)
+                self.assertEqual(started["status"], "running")
+                job_id = started["job_id"]
 
-                time.sleep(0.15)
-                t0 = time.monotonic()
                 client.send(3, "ping")
-                ping_resp = client.wait_response(3, timeout=1.5)
-                self.assertEqual(ping_resp["result"], {})
-                self.assertLess(time.monotonic() - t0, 1.5)
+                self.assertEqual(client.wait_response(3, timeout=1.5)["result"], {})
 
                 jobs_res = client.call_tool(4, "opencode_list_jobs", {}, timeout=1.5)
                 self.assertEqual(len(jobs_res["jobs"]), 1)
-                job_id = jobs_res["jobs"][0]["job_id"]
                 self.assertEqual(jobs_res["jobs"][0]["status"], "running")
 
                 stop_res = client.call_tool(5, "opencode_stop", {"job_id": job_id}, timeout=5.0)
                 self.assertEqual(stop_res["status"], "stopped")
-
-                run_resp = client.wait_response(2, timeout=5.0)
-                run_payload = json.loads(run_resp["result"]["content"][0]["text"])
-                self.assertEqual(run_payload["status"], "stopped")
             finally:
                 client.close()
 
@@ -266,8 +292,7 @@ class TestOpencodeMCP(unittest.TestCase):
                         "role": "worker",
                         "workdir": str(workdir),
                         "model": "test/model",
-                        "prompt": "SLEEP:0.4",
-                        "wait_seconds": 0,
+                        "prompt": "SLEEP:0.35",
                     },
                 )
                 if run_payload["notify_socket"] is None:
@@ -285,7 +310,54 @@ class TestOpencodeMCP(unittest.TestCase):
                     check=False,
                 )
                 self.assertEqual(wait_res.returncode, 0, wait_res.stderr)
-                self.assertEqual(wait_res.stdout.strip(), "completed 0")
+                self.assertEqual(wait_res.stdout.strip(), f"{job_id} completed 0")
+            finally:
+                client.close()
+
+    def test_async_event_notification_and_kernel_done_file_wait(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            fake_bin = write_fake_opencode(tmp_path)
+            runtime_dir = tmp_path / "runtime"
+            workdir = tmp_path / "proj"
+            workdir.mkdir()
+
+            client = MCPClient(fake_bin, runtime_dir)
+            try:
+                run_payload = client.call_tool(
+                    1,
+                    "opencode_run",
+                    {
+                        "role": "worker",
+                        "workdir": str(workdir),
+                        "model": "test/model",
+                        "prompt": "SLEEP:0.3",
+                    },
+                )
+                self.assertEqual(run_payload["status"], "running")
+                job_id = run_payload["job_id"]
+                done_path = run_payload["done_path"]
+                self.assertIn("--done-file", run_payload["wait_command"])
+
+                wait_res = subprocess.run(
+                    [sys.executable, str(WAIT_SCRIPT), job_id, "--done-file", done_path],
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                    check=False,
+                )
+                self.assertEqual(wait_res.returncode, 0, wait_res.stderr)
+                self.assertEqual(wait_res.stdout.strip(), f"{job_id} completed 0")
+
+                notif = client.wait_notification(
+                    lambda m: m.get("method") == "notifications/message"
+                    and m.get("params", {}).get("data", {}).get("job_id") == job_id,
+                    timeout=5.0,
+                )
+                data = notif["params"]["data"]
+                self.assertEqual(data["event"], "job_finished")
+                self.assertEqual(data["status"], "completed")
+                self.assertEqual(data["exit_code"], 0)
             finally:
                 client.close()
 
@@ -301,30 +373,26 @@ class TestOpencodeMCP(unittest.TestCase):
 
             client = MCPClient(fake_bin, runtime_dir)
             try:
-                clean = client.call_tool(
+                clean = client.run_and_collect(
                     1,
-                    "opencode_run",
                     {
                         "role": "reviewer",
                         "workdir": str(repo),
                         "model": "test/model",
                         "prompt": "CLEAN_REVIEW",
-                        "wait_seconds": 10,
                     },
                 )
                 self.assertTrue(clean["review_write_check_available"])
                 self.assertEqual(clean["workdir_changes_during_review"], [])
                 self.assertNotIn("reviewer_modified_workdir", clean["attention_reasons"])
 
-                tampered = client.call_tool(
+                tampered = client.run_and_collect(
                     2,
-                    "opencode_run",
                     {
                         "role": "reviewer",
                         "workdir": str(repo),
                         "model": "test/model",
                         "prompt": f"MODIFY:{tracked}",
-                        "wait_seconds": 10,
                     },
                 )
                 self.assertTrue(tampered["review_write_check_available"])
@@ -347,15 +415,13 @@ class TestOpencodeMCP(unittest.TestCase):
 
             client = MCPClient(fake_bin, runtime_dir)
             try:
-                res = client.call_tool(
+                res = client.run_and_collect(
                     1,
-                    "opencode_run",
                     {
                         "role": "reviewer",
                         "workdir": str(non_git),
                         "model": "test/model",
                         "prompt": "CLEAN_REVIEW",
-                        "wait_seconds": 10,
                     },
                 )
                 self.assertFalse(res["review_write_check_available"])
@@ -375,14 +441,12 @@ class TestOpencodeMCP(unittest.TestCase):
 
             client = MCPClient(fake_bin, runtime_dir)
             try:
-                missing = client.call_tool(
+                missing = client.run_and_collect(
                     1,
-                    "opencode_run",
                     {
                         "role": "worker",
                         "workdir": str(subdir),
                         "prompt": "PING",
-                        "wait_seconds": 10,
                     },
                 )
                 self.assertIn("error", missing)
@@ -400,14 +464,12 @@ class TestOpencodeMCP(unittest.TestCase):
                     encoding="utf-8",
                 )
 
-                from_subdir = client.call_tool(
+                from_subdir = client.run_and_collect(
                     2,
-                    "opencode_run",
                     {
                         "role": "reviewer",
                         "workdir": str(subdir),
                         "prompt": "CLEAN_REVIEW",
-                        "wait_seconds": 10,
                     },
                 )
                 self.assertEqual(from_subdir["model_requested"], "proj/mid#high")
@@ -415,15 +477,13 @@ class TestOpencodeMCP(unittest.TestCase):
                 self.assertEqual(from_subdir["model_source"], "project_config")
                 self.assertEqual(from_subdir["models_config_path"], str(cfg_path.resolve()))
 
-                override = client.call_tool(
+                override = client.run_and_collect(
                     3,
-                    "opencode_run",
                     {
                         "role": "worker",
                         "workdir": str(subdir),
                         "model": "explicit/fast#x",
                         "prompt": "PING",
-                        "wait_seconds": 10,
                     },
                 )
                 self.assertEqual(override["model_requested"], "explicit/fast#x")

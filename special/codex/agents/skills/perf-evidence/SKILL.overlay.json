@@ -1,0 +1,14 @@
+{
+  "operations": [
+    {
+      "op": "replace",
+      "old": "compatibility: 需要宿主支持子代理及独立审核上下文，并具备代表性负载的运行环境。",
+      "new": "compatibility: 需要 Codex 原生 worker 子代理与 main-worker 所需的 OpenCode MCP 审核服务，并具备代表性负载的运行环境。"
+    },
+    {
+      "op": "replace",
+      "old": "调度、交接和审核遵循 `main-worker`，执行者即子代理 `worker`，审核者即 `reviewer`。",
+      "new": "调度、交接和审核遵循 `main-worker`：执行者使用 Codex 原生 `worker` 子代理，审核者使用 OpenCode MCP 审核会话。"
+    }
+  ]
+}

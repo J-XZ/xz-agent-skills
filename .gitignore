@@ -1,2 +1,4 @@
 __pycache__/
-special/antigravity/models.local.json
+special/shared/models.local.json
+special/codex/agents/worker.local.toml
+tools/codex-watch/target/

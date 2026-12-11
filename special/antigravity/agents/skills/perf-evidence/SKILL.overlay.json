@@ -3,12 +3,12 @@
     {
       "op": "replace",
       "old": "compatibility: 需要宿主支持子代理及独立审核上下文，并具备代表性负载的运行环境。",
-      "new": "compatibility: 需要已启用 main-worker 所需的 OpenCode MCP 服务及对应模型，并具备代表性负载的运行环境。"
+      "new": "compatibility: 需要已启用 main-worker 所需的 Codex（执行者）与 OpenCode（审核者）MCP 服务及对应模型，并具备代表性负载的运行环境。"
     },
     {
       "op": "replace",
       "old": "调度、交接和审核遵循 `main-worker`，执行者即子代理 `worker`，审核者即 `reviewer`。",
-      "new": "调度、交接和独立审核使用 `main-worker` 指定的 OpenCode 会话。"
+      "new": "调度、交接和独立审核使用 `main-worker` 指定的 Codex 执行会话与 OpenCode 审核会话。"
     }
   ]
 }

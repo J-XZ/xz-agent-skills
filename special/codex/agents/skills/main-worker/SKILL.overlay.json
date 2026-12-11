@@ -1,0 +1,29 @@
+{
+  "operations": [
+    {
+      "op": "replace",
+      "old": "description: 成本分层调度与验收：主代理拆解、核实与裁决，廉价执行者按步实现和测试，中档审核者独立核查；含核心规则。用户要求\"拆分任务\"\"调度子代理\"\"一个做一个审\"\"交叉审核\"或需独立审核时使用。\ncompatibility: 需要宿主支持子代理及独立审核上下文。\n---\n\n# 主代理调度与验收\n\n开始前确认宿主支持子代理、独立审核上下文及取得最终回报；缺失时报告阻塞。",
+      "new": "description: Codex 主代理按成本分层调度与验收：主代理拆解、核实与裁决，Codex 原生 worker 子代理按步实现和测试，OpenCode MCP 独立审核者只读核查；含核心规则。用户要求\"拆分任务\"\"调度子代理\"\"一个做一个审\"\"交叉审核\"或需独立审核时使用。\ncompatibility: 需要受信任项目已加载 .codex/agents/worker.toml 与 .codex/config.toml 中的 xz-agent-skills-opencode MCP 服务（宿主机已安装 OpenCode v2 CLI 并配置审核模型权限）。\n---\n\n# 主代理调度与验收\n\nCodex 担任主代理：执行者使用项目内 `.codex/agents/worker.toml` 定义的 Codex 原生 `worker` 子代理，审核者通过 `xz-agent-skills-opencode` MCP 调度独立 OpenCode v2 会话；所需能力缺失时报告阻塞。"
+    },
+    {
+      "op": "replace",
+      "old": "| 执行者 | 子代理 `worker` | 忠实按方案读代码、实现、运行实验和测试、整理数据、清理脚手架 |\n| 审核者 | 子代理 `reviewer` | 只读核查差异、关键证据和结论，可写审核报告 |",
+      "new": "| 执行者 | Codex 原生子代理 `worker` | 忠实按方案读代码、实现、运行实验和测试、整理数据、清理脚手架 |\n| 审核者 | OpenCode MCP 审核会话 | 只读核查差异、关键证据和结论，可写审核报告 |"
+    },
+    {
+      "op": "replace",
+      "old": "- 模型由客户端配置的 `worker`、`reviewer` 决定；缺失时用默认子代理并告知成本分层未生效。首次派发后核对宿主所示实际模型，不符时告知用户；用户指定模型时遵守。\n- 执行者受阻时先拆小或补指导重派，仍无进展才交主代理。**极难问题**（重派仍卡或证据矛盾、跨模块取舍、需求歧义、不可逆/高风险决定）由主代理定方案或接口约定，验证与实现仍交执行者并经过审核。\n- 子代理不再次委派。",
+      "new": "- 执行者模型与思考等级由项目内 `<project>/.codex/agents/worker.toml` 配置；审核者仅在认真模式下从 `<project>/.agents/xz-agent-skills-models.json` 中的 `reviewer` 读取，用户临时指定模型时从其要求。\n- 执行者受阻时先拆小或补指导重派，仍无进展才交主代理。**极难问题**（重派仍卡或证据矛盾、跨模块取舍、需求歧义、不可逆/高风险决定）由主代理定方案或接口约定，验证与实现仍交执行者并经过审核。\n- 子代理不再次委派。\n\n## 混合委派规则（Codex 原生 Worker + OpenCode MCP Reviewer）\n\n- **执行者**：直接委派给 Codex 原生 `worker` 子代理，复用项目 `.agents/skills/` 中的技能，由 Codex 原生机制等待与收口。\n- **审核者（仅认真模式）**：仅在用户明确开启“认真模式”时通过 `opencode_run`、`opencode_status`、`opencode_stop`、`opencode_list_jobs` 调度（`role: \"reviewer\"`、`workdir`: 项目绝对路径、`handoff_file`: 交接单绝对路径），不直接在终端运行 `opencode`；默认模式不调用也不要求 `opencode_*` 就绪。认真模式下默认不传 `model`，由 MCP 从 `workdir` 向上查找 `.agents/xz-agent-skills-models.json` 解析，仅用户临时指定模型时显式传 `model`。\n- 审核者仅可写指定审核报告，首次派发只收交接单和证据路径；MCP 返回非空 `workdir_changes_during_review` 立即视为越权阻塞。\n- **每次审核默认新建会话**（不传 `session_id`），仅同一步骤补报或审核复核时传 `session_id` 续接。"
+    },
+    {
+      "op": "replace",
+      "old": "执行者选 `worker`，审核者选 `reviewer`。交接单自包含，大段源码和日志用路径引用：",
+      "new": "执行者派给 Codex 原生 `worker`，审核者仅在认真模式下通过 `opencode_run(role=\"reviewer\")` 派发。交接单自包含，大段源码和日志用路径引用："
+    },
+    {
+      "op": "replace",
+      "old": "- 维护在途台账（步骤、角色、会话、状态），派发、重派和交付前与宿主列表核对。\n- 被取代、取消或验收的会话不再承担该工作；仍在运行的用宿主机制或“停止并回报”结束，无法停止时不再复用并在交付中列出。交付前所有子代理均已结束或列出。\n- 用宿主完成通知、原生等待或同步调用取结束信号（启动回执、进度和文件出现不算结束）。等待期间只做独立工作，无独立工作或名额满时进入宿主等待；禁 `sleep` 或轮询报告路径。\n- 结束后结合状态、退出码、报告与核实后的原始证据验收；回报不全时向原会话补报一次，仍不全按 `BLOCKED` 处理。未收结束信号时继续等待；报错、超时或通知丢失时核对一次状态，确认旧执行停止再有限重试，无法确认则报告阻塞。",
+      "new": "- 维护在途台账（步骤、角色、会话或 `job_id`/`session_id`、状态），派发、重派和交付前核对 Codex 子代理状态（认真模式同时调用 `opencode_list_jobs` 确认无遗留运行作业）。\n- **执行者等待**：使用 Codex 原生子代理等待与停止机制，禁 `sleep` 或轮询报告路径。\n- **审核者纯异步并发与事件驱动（仅认真模式，对主代理 token 友好，不预设任务耗时）**：`opencode_run` 始终异步立即返回精简回执（`job_id`、`done_path`、`wait_command`），支持多个后台审核并发运行。前台有独立工作时继续并行推进；需等待时用单个后台 `wait_job.py` 监听全部在途审核（支持多 `job_id` 或多 `--done-file`，默认任一完成即唤醒，批量汇合可加 `--all` 减少唤醒轮次），收到完成事件（`wait_job.py` 退出或 MCP `notifications/message` 推送）后再调用一次 `opencode_status` 验收；禁 `sleep` 或运行中反复查状态。\n- 每次 MCP 返回优先看 `needs_attention`、`attention_reasons` 与 `detected_outcome`；结合 MCP 摘要（`exit_code`、`session_id`、`model_requested`、`detected_outcome`、`assistant_text`、`errors`、`stderr_tail`）与 `REPORT` 验收，缺项时传同 `session_id` 补报一次，仍不全按 `BLOCKED` 处理。"
+    }
+  ]
+}

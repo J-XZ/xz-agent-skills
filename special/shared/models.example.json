@@ -1,6 +1,7 @@
 {
   "worker": {
-    "model": "<provider/cheap-model#variant>"
+    "model": "<codex-model>",
+    "reasoning_effort": "<low|medium|high|max>"
   },
   "reviewer": {
     "model": "<provider/mid-model#variant>"

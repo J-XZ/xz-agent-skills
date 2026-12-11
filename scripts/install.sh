@@ -3,33 +3,31 @@ set -euo pipefail
 
 usage() {
   cat <<'EOF'
-Usage: scripts/install.sh [--special-antigravity] [--dry-run] [--path DIR]... [USER HOST]
+Usage: scripts/install.sh [--special-antigravity | --special-codex] [--dry-run] [--path DIR]... [USER HOST]
 
 Install skills to ${XDG_DATA_HOME:-$HOME/.local/share}/xz-agent-skills/.agents/skills
 and optionally copy them into project directories specified by --path.
-With --special-antigravity, build the Antigravity plugin (skills + OpenCode MCP) at
-${XDG_DATA_HOME:-$HOME/.local/share}/xz-agent-skills/special/antigravity/.agents/plugins/xz-agent-skills.
 
-All project installations always copy real directories (no symlinks). Any existing
-symlink at a target path is removed and replaced with a real directory copy.
-
-If USER and HOST are provided as the last two arguments, all operations run remotely
-over "ssh USER@HOST" (global install and any --path copies run on the remote host).
-Otherwise, installation runs on the local machine.
-
+Modes:
+  (default)     Standard edition (OpenCode, Pi, and other Agent Skills hosts): copies skills to global dir and each --path.
   --special-antigravity
-                Install the Antigravity plugin bundle instead of standard skills.
+                Antigravity plugin bundle (skills + Codex/OpenCode MCP) at global plugins dir and
+                each sibling "<project>/.agents/plugins/xz-agent-skills".
+  --special-codex
+                Project-only Codex hybrid edition (requires --path; writes nothing globally):
+                - renders Codex skills into "<project>/.agents/skills"
+                - installs shared OpenCode MCP into "<project>/.agents/mcp/xz-agent-skills-opencode"
+                - registers [mcp_servers.xz-agent-skills-opencode] in "<project>/.codex/config.toml"
+                - writes "<project>/.codex/agents/worker.toml" and
+                  "<project>/.agents/xz-agent-skills-models.json"
+
+Options:
   --dry-run     Validate inputs and preview planned changes without writing or deleting any files.
   --path DIR    Must be "<project>/.agents/skills" under an existing project directory (repeatable).
-                Standard mode copies skills into DIR.
-                With --special-antigravity, does NOT install into DIR; instead copies
-                the plugin into the sibling "<project>/.agents/plugins/xz-agent-skills" directory
-                and cleans up managed skills from DIR.
   -h, --help    Show this help.
 
-Existing versions in the global install directory, existing symlinks, and previously
-managed copies at project targets are overwritten automatically. Unmanaged real files
-or directories at project targets are never overwritten.
+If USER and HOST are provided as the last two arguments, all operations run remotely
+over "ssh USER@HOST". Unmanaged real files or directories at project targets are never overwritten.
 EOF
 }
 
@@ -55,14 +53,19 @@ extract_project_dir_from_skills_path() {
   printf '%s' "$proj"
 }
 
-antigravity=false
+mode="standard"
 dry_run=false
 paths=()
 positionals=()
 while (($#)); do
   if ((${#positionals[@]} == 0)); then
     case "$1" in
-      --special-antigravity) antigravity=true; shift; continue ;;
+      --special-antigravity)
+        [[ "$mode" == "standard" || "$mode" == "antigravity" ]] || die "Cannot combine --special-antigravity and --special-codex"
+        mode="antigravity"; shift; continue ;;
+      --special-codex)
+        [[ "$mode" == "standard" || "$mode" == "codex" ]] || die "Cannot combine --special-antigravity and --special-codex"
+        mode="codex"; shift; continue ;;
       --dry-run) dry_run=true; shift; continue ;;
       --path)
         (($# >= 2)) && [[ -n "$2" && "$2" != -* ]] || die "$1 requires a directory"
@@ -90,6 +93,10 @@ elif ((${#positionals[@]} != 0)); then
   die "Remote installation requires both USER and HOST as the last two arguments (use --help)"
 fi
 
+if [[ "$mode" == "codex" && ${#paths[@]} -eq 0 ]]; then
+  die "--special-codex is project-scoped and requires at least one --path '<project>/.agents/skills'"
+fi
+
 project_raw_dirs=()
 for path_dir in ${paths[@]+"${paths[@]}"}; do
   project_raw_dirs+=("$(extract_project_dir_from_skills_path "$path_dir")")
@@ -98,22 +105,47 @@ done
 script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 repo_root="$(cd -- "$script_dir/.." && pwd -P)"
 source_dir="$(cd -- "$repo_root/agents/skills" && pwd -P)"
-special_root="$repo_root/special/antigravity"
-[[ -d "$special_root" ]] && special_root="$(cd -- "$special_root" && pwd -P)"
-special_dir="$special_root/agents/skills"
-special_plugin_json="$special_root/plugin.json"
-special_mcp_script="$special_root/mcp/opencode_mcp.py"
-special_wait_script="$special_root/mcp/wait_job.py"
-special_render_script="$special_root/render_skill.py"
-special_models_local="$special_root/models.local.json"
-plugin_name="xz-agent-skills"
+special_base="$repo_root/special"
+[[ -d "$special_base" ]] && special_base="$(cd -- "$special_base" && pwd -P)"
+shared_root="$special_base/shared"
+shared_mcp_script="$shared_root/mcp/opencode_mcp.py"
+shared_wait_script="$shared_root/mcp/wait_job.py"
+shared_render_script="$shared_root/render_skill.py"
+shared_codex_cfg_script="$shared_root/codex_config.py"
+shared_models_local="$shared_root/models.local.json"
 
-if $antigravity; then
+plugin_name="xz-agent-skills"
+mcp_name="xz-agent-skills-opencode"
+
+special_root=""
+special_dir=""
+special_plugin_json=""
+antigravity_codex_mcp_script=""
+codex_worker_default=""
+codex_worker_local=""
+
+if [[ "$mode" == "antigravity" ]]; then
+  special_root="$special_base/antigravity"
+  special_dir="$special_root/agents/skills"
+  special_plugin_json="$special_root/plugin.json"
+  antigravity_codex_mcp_script="$special_root/mcp/codex_mcp.py"
   [[ -d "$special_dir" ]] || die "Missing Antigravity skills: $special_dir"
   [[ -f "$special_plugin_json" ]] || die "Missing Antigravity plugin manifest: $special_plugin_json"
-  [[ -f "$special_mcp_script" ]] || die "Missing Antigravity MCP server script: $special_mcp_script"
-  [[ -f "$special_wait_script" ]] || die "Missing Antigravity event waiter script: $special_wait_script"
-  [[ -f "$special_render_script" ]] || die "Missing Antigravity skill renderer script: $special_render_script"
+  [[ -f "$antigravity_codex_mcp_script" ]] || die "Missing Antigravity Codex MCP server script: $antigravity_codex_mcp_script"
+  [[ -f "$shared_mcp_script" ]] || die "Missing shared MCP server script: $shared_mcp_script"
+  [[ -f "$shared_wait_script" ]] || die "Missing shared event waiter script: $shared_wait_script"
+  [[ -f "$shared_render_script" ]] || die "Missing shared skill renderer script: $shared_render_script"
+elif [[ "$mode" == "codex" ]]; then
+  special_root="$special_base/codex"
+  special_dir="$special_root/agents/skills"
+  codex_worker_default="$special_root/agents/worker.toml"
+  codex_worker_local="$special_root/agents/worker.local.toml"
+  [[ -d "$special_dir" ]] || die "Missing Codex skills: $special_dir"
+  [[ -f "$codex_worker_default" ]] || die "Missing Codex worker agent template: $codex_worker_default"
+  [[ -f "$shared_mcp_script" ]] || die "Missing shared MCP server script: $shared_mcp_script"
+  [[ -f "$shared_wait_script" ]] || die "Missing shared event waiter script: $shared_wait_script"
+  [[ -f "$shared_render_script" ]] || die "Missing shared skill renderer script: $shared_render_script"
+  [[ -f "$shared_codex_cfg_script" ]] || die "Missing shared Codex config helper: $shared_codex_cfg_script"
 fi
 
 shopt -s nullglob
@@ -124,29 +156,29 @@ for source in "${sources[@]}"; do
   [[ -d "$source" && ! -L "$source" && -f "$source/SKILL.md" ]] || die "Invalid skill directory: $source"
   [[ "$name" =~ ^[a-z0-9]+(-[a-z0-9]+)*$ && ${#name} -le 64 ]] || die "Invalid skill name: $name"
   definition="$source/SKILL.md"
-  if $antigravity && [[ -f "$special_dir/$name/SKILL.md" ]]; then definition="$special_dir/$name/SKILL.md"; fi
+  if [[ -n "$special_dir" && -f "$special_dir/$name/SKILL.md" ]]; then definition="$special_dir/$name/SKILL.md"; fi
   declared="$(awk 'NR == 1 { if ($0 != "---") exit; next } /^---$/ { exit } sub(/^name:[ \t]*/, "") { print; exit }' "$definition")"
   [[ "$declared" == "$name" ]] || die "Frontmatter name '$declared' does not match directory: $source"
 done
 
-if $antigravity; then
+if [[ -n "$special_dir" ]]; then
   for override in "$special_dir"/*; do
     oname="${override##*/}"
-    [[ -d "$override" && ! -L "$override" ]] || die "Invalid Antigravity override skill directory: $override"
+    [[ -d "$override" && ! -L "$override" ]] || die "Invalid override skill directory: $override"
     has_full=false
     has_overlay=false
     [[ -f "$override/SKILL.md" ]] && has_full=true
     [[ -f "$override/SKILL.overlay.json" ]] && has_overlay=true
     if $has_full && $has_overlay; then
-      die "Antigravity override cannot contain both SKILL.md and SKILL.overlay.json: $override"
+      die "Override cannot contain both SKILL.md and SKILL.overlay.json: $override"
     fi
     if ! $has_full && ! $has_overlay; then
-      die "Invalid Antigravity override skill directory (missing SKILL.md or SKILL.overlay.json): $override"
+      die "Invalid override skill directory (missing SKILL.md or SKILL.overlay.json): $override"
     fi
-    [[ -d "$source_dir/$oname" ]] || die "Antigravity override has no matching base skill: $override"
+    [[ -d "$source_dir/$oname" ]] || die "Override has no matching base skill: $override"
     if $has_overlay && command -v python3 >/dev/null 2>&1; then
-      python3 "$special_render_script" "$source_dir/$oname/SKILL.md" "$override/SKILL.overlay.json" --check-name "$oname" \
-        || die "Invalid Antigravity overlay: $override/SKILL.overlay.json"
+      python3 "$shared_render_script" "$source_dir/$oname/SKILL.md" "$override/SKILL.overlay.json" --check-name "$oname" \
+        || die "Invalid overlay: $override/SKILL.overlay.json"
     fi
   done
 fi
@@ -156,7 +188,8 @@ if [[ -n "$remote_user" ]]; then
   command -v tar >/dev/null 2>&1 || die "tar is required for remote installation"
 
   remote_args=()
-  $antigravity && remote_args+=(--special-antigravity)
+  [[ "$mode" == "antigravity" ]] && remote_args+=(--special-antigravity)
+  [[ "$mode" == "codex" ]] && remote_args+=(--special-codex)
   $dry_run && remote_args+=(--dry-run)
   for path_dir in ${paths[@]+"${paths[@]}"}; do
     remote_args+=(--path "$path_dir")
@@ -168,10 +201,16 @@ if [[ -n "$remote_user" ]]; then
   done
 
   tar_paths=(scripts/install.sh agents/skills)
-  $antigravity && tar_paths+=(special/antigravity)
+  [[ -d "$shared_root" ]] && tar_paths+=(special/shared)
+  [[ "$mode" == "antigravity" ]] && tar_paths+=(special/antigravity)
+  [[ "$mode" == "codex" ]] && tar_paths+=(special/codex)
 
+  tar_opts=()
+  if tar --version 2>/dev/null | grep -qi bsdtar; then
+    tar_opts=(--no-xattrs --no-fflags --no-mac-metadata)
+  fi
   remote_cmd="set -euo pipefail; tmp=\$(mktemp -d); trap 'rm -rf -- \"\$tmp\"' EXIT; tar -xf - -C \"\$tmp\"; bash \"\$tmp/scripts/install.sh\"${quoted_args}"
-  COPYFILE_DISABLE=1 tar -cf - -C "$repo_root" "${tar_paths[@]}" | ssh -- "${remote_user}@${remote_host}" "bash -lc $(printf '%q' "$remote_cmd")"
+  COPYFILE_DISABLE=1 tar ${tar_opts[@]+"${tar_opts[@]}"} -cf - -C "$repo_root" "${tar_paths[@]}" | ssh -- "${remote_user}@${remote_host}" "bash -lc $(printf '%q' "$remote_cmd")"
   exit 0
 fi
 
@@ -181,22 +220,38 @@ resolve_dir_maybe_create() {
   if [[ -d "$dir" ]]; then cd -- "$dir" && pwd -P; else printf '%s' "$dir"; fi
 }
 
-base_prefix="$(resolve_dir_maybe_create "${XDG_DATA_HOME:-${HOME:?HOME is required}/.local/share}/xz-agent-skills")"
-prefix="$base_prefix"
-if $antigravity; then
-  command -v python3 >/dev/null 2>&1 || die "python3 is required for --special-antigravity"
-  prefix="$base_prefix/special/antigravity"
-fi
-prefix="$(resolve_dir_maybe_create "$prefix")"
+find_opencode_bin() {
+  local found
+  found="$(command -v opencode || true)"
+  if [[ -n "$found" ]]; then printf '%s' "$found"; return 0; fi
+  for candidate in \
+    "$HOME/.opencode/bin/opencode" \
+    "$HOME/.local/bin/opencode" \
+    "$HOME/.bun/bin/opencode" \
+    "/opt/homebrew/bin/opencode" \
+    "/usr/local/bin/opencode"; do
+    if [[ -x "$candidate" ]]; then printf '%s' "$candidate"; return 0; fi
+  done
+}
 
-if $antigravity; then
-  destination="$prefix/.agents/plugins"
-else
-  destination="$prefix/.agents/skills"
-fi
-case "$destination/" in "$source_dir/"*|"$special_root/"*) die "Installation must be outside the source skills directories" ;; esac
-destination="$(resolve_dir_maybe_create "$destination")"
-case "$destination/" in "$source_dir/"*|"$special_root/"*) die "Installation resolves into a source skills directory" ;; esac
+find_codex_bin() {
+  local found
+  found="$(command -v codex || true)"
+  if [[ -n "$found" ]]; then printf '%s' "$found"; return 0; fi
+  for candidate in \
+    "/opt/homebrew/bin/codex" \
+    "/usr/local/bin/codex" \
+    "$HOME/.local/bin/codex" \
+    "$HOME/.npm-global/bin/codex" \
+    "$HOME/.bun/bin/codex" \
+    "$HOME/.cargo/bin/codex" \
+    "/Applications/Codex.app/Contents/Resources/codex"; do
+    if [[ -x "$candidate" ]]; then printf '%s' "$candidate"; return 0; fi
+  done
+}
+
+base_prefix="${XDG_DATA_HOME:-${HOME:?HOME is required}/.local/share}/xz-agent-skills"
+if [[ -d "$base_prefix" ]]; then base_prefix="$(cd -- "$base_prefix" && pwd -P)"; fi
 
 has_managed_marker() {
   local entry="$1" expected="$2"
@@ -226,16 +281,45 @@ is_managed_plugin_entry() {
   has_managed_marker "$entry" "xz-agent-skills:plugin:$plugin_name"
 }
 
+is_managed_mcp_entry() {
+  has_managed_marker "$1" "xz-agent-skills:mcp:$mcp_name"
+}
+
+codex_bin=""
+if [[ "$mode" == "antigravity" || "$mode" == "codex" ]]; then
+  command -v python3 >/dev/null 2>&1 || die "python3 is required for --special-$mode"
+  python_bin="$(command -v python3)"
+  opencode_bin="$(find_opencode_bin)"
+  [[ "$mode" == "antigravity" ]] && codex_bin="$(find_codex_bin)"
+fi
+
+destination=""
+prefix=""
+if [[ "$mode" == "standard" || "$mode" == "antigravity" ]]; then
+  base_prefix="$(resolve_dir_maybe_create "$base_prefix")"
+  prefix="$base_prefix"
+  [[ "$mode" == "antigravity" ]] && prefix="$base_prefix/special/antigravity"
+  prefix="$(resolve_dir_maybe_create "$prefix")"
+  if [[ "$mode" == "antigravity" ]]; then
+    destination="$prefix/.agents/plugins"
+  else
+    destination="$prefix/.agents/skills"
+  fi
+  case "$destination/" in "$source_dir/"*|"$special_base/"*) die "Installation must be outside the source skills directories" ;; esac
+  destination="$(resolve_dir_maybe_create "$destination")"
+  case "$destination/" in "$source_dir/"*|"$special_base/"*) die "Installation resolves into a source skills directory" ;; esac
+fi
+
 resolved_proj_dirs=()
 resolved_target_dirs=()
 for proj_raw in ${project_raw_dirs[@]+"${project_raw_dirs[@]}"}; do
   [[ -d "$proj_raw" ]] || die "Project directory does not exist: $proj_raw"
   proj_dir="$(cd -- "$proj_raw" && pwd -P)"
   [[ "$proj_dir" != "/" ]] || die "Project directory cannot be '/': $proj_raw"
-  if $antigravity; then
+  if [[ "$mode" == "antigravity" ]]; then
     target_dir="$(resolve_dir_maybe_create "$proj_dir/.agents/plugins")"
     case "$target_dir/" in
-      "$source_dir/"*|"$special_root/"*|"$destination/"*) die "Target directory must be outside source and global plugins: $target_dir" ;;
+      "$source_dir/"*|"$special_base/"*|"$destination/"*) die "Target directory must be outside source and global plugins: $target_dir" ;;
     esac
     proj_plugin="$target_dir/$plugin_name"
     if [[ -e "$proj_plugin" && ! -L "$proj_plugin" ]] && ! is_managed_plugin_entry "$proj_plugin"; then
@@ -244,63 +328,85 @@ for proj_raw in ${project_raw_dirs[@]+"${project_raw_dirs[@]}"}; do
   else
     target_dir="$(resolve_dir_maybe_create "$proj_dir/.agents/skills")"
     case "$target_dir/" in
-      "$source_dir/"*|"$special_root/"*|"$destination/"*) die "Target directory must be outside source and global skills: $target_dir" ;;
+      "$source_dir/"*|"$special_base/"*) die "Target directory must be outside source directories: $target_dir" ;;
     esac
+    if [[ -n "$destination" ]]; then
+      case "$target_dir/" in "$destination/"*) die "Target directory must be outside global skills: $target_dir" ;; esac
+    fi
     for source in "${sources[@]}"; do
       target="$target_dir/${source##*/}"
       if [[ -e "$target" && ! -L "$target" ]] && ! is_managed_skill_entry "$target"; then
         die "Unmanaged destination: $target"
       fi
     done
+    if [[ "$mode" == "codex" ]]; then
+      proj_mcp="$proj_dir/.agents/mcp/$mcp_name"
+      if [[ -e "$proj_mcp" && ! -L "$proj_mcp" ]] && ! is_managed_mcp_entry "$proj_mcp"; then
+        die "Unmanaged destination: $proj_mcp"
+      fi
+    fi
   fi
   resolved_proj_dirs+=("$proj_dir")
   resolved_target_dirs+=("$target_dir")
 done
 
 if $dry_run; then
-  if $antigravity; then
+  if [[ "$mode" == "antigravity" ]]; then
     printf '[dry-run] Would install/update global plugin: %s\n' "$destination/$plugin_name"
     for proj_dir in ${resolved_proj_dirs[@]+"${resolved_proj_dirs[@]}"}; do
-      old_skills_dir="$proj_dir/.agents/skills"
-      if [[ -d "$old_skills_dir" ]]; then
-        for old_entry in "$old_skills_dir"/*; do
+      if [[ -d "$proj_dir/.agents/skills" ]]; then
+        for old_entry in "$proj_dir/.agents/skills"/*; do
           is_managed_skill_entry "$old_entry" && printf '[dry-run] Would remove old managed skill: %s\n' "$old_entry"
         done
       fi
+      is_managed_mcp_entry "$proj_dir/.agents/mcp/$mcp_name" && printf '[dry-run] Would remove old managed MCP: %s\n' "$proj_dir/.agents/mcp/$mcp_name"
+      [[ -f "$proj_dir/.codex/config.toml" ]] && printf '[dry-run] Would remove managed Codex MCP block if present: %s\n' "$proj_dir/.codex/config.toml"
       printf '[dry-run] Would install/update project plugin: %s\n' "$proj_dir/.agents/plugins/$plugin_name"
       proj_models="$proj_dir/.agents/xz-agent-skills-models.json"
-      if [[ -f "$proj_models" ]]; then
-        printf '[dry-run] Would preserve project models config: %s\n' "$proj_models"
-      elif [[ -f "$special_models_local" ]]; then
-        printf '[dry-run] Would initialize project models config: %s\n' "$proj_models"
-      else
-        printf '[dry-run] Note: would remind to create %s\n' "$proj_models"
+      if [[ -f "$shared_models_local" ]]; then
+        printf '[dry-run] Would write project models config: %s\n' "$proj_models"
+      fi
+    done
+  elif [[ "$mode" == "codex" ]]; then
+    for proj_dir in ${resolved_proj_dirs[@]+"${resolved_proj_dirs[@]}"}; do
+      is_managed_plugin_entry "$proj_dir/.agents/plugins/$plugin_name" && printf '[dry-run] Would remove old managed plugin: %s\n' "$proj_dir/.agents/plugins/$plugin_name"
+      printf '[dry-run] Would install/update %d Codex skills into: %s\n' "${#sources[@]}" "$proj_dir/.agents/skills"
+      printf '[dry-run] Would install/update project MCP: %s\n' "$proj_dir/.agents/mcp/$mcp_name"
+      printf '[dry-run] Would upsert [mcp_servers.%s] in: %s\n' "$mcp_name" "$proj_dir/.codex/config.toml"
+      printf '[dry-run] Would write project Codex worker config: %s\n' "$proj_dir/.codex/agents/worker.toml"
+      proj_models="$proj_dir/.agents/xz-agent-skills-models.json"
+      if [[ -f "$shared_models_local" ]]; then
+        printf '[dry-run] Would write project models config: %s\n' "$proj_models"
       fi
     done
   else
     printf '[dry-run] Would install/update %d global skills into: %s\n' "${#sources[@]}" "$destination"
     for proj_dir in ${resolved_proj_dirs[@]+"${resolved_proj_dirs[@]}"}; do
-      old_plugin_entry="$proj_dir/.agents/plugins/$plugin_name"
-      is_managed_plugin_entry "$old_plugin_entry" && printf '[dry-run] Would remove old managed plugin: %s\n' "$old_plugin_entry"
+      is_managed_plugin_entry "$proj_dir/.agents/plugins/$plugin_name" && printf '[dry-run] Would remove old managed plugin: %s\n' "$proj_dir/.agents/plugins/$plugin_name"
+      is_managed_mcp_entry "$proj_dir/.agents/mcp/$mcp_name" && printf '[dry-run] Would remove old managed MCP: %s\n' "$proj_dir/.agents/mcp/$mcp_name"
+      [[ -f "$proj_dir/.codex/config.toml" ]] && printf '[dry-run] Would remove managed Codex MCP block if present: %s\n' "$proj_dir/.codex/config.toml"
       printf '[dry-run] Would install/update %d project skills into: %s\n' "${#sources[@]}" "$proj_dir/.agents/skills"
     done
   fi
   exit 0
 fi
 
-lock="$prefix/.install-lock"
-mkdir -- "$lock" 2>/dev/null || die "Installation locked: $lock (if interrupted, verify no installer is running before removing it)"
+locks=()
 stages=()
 cleanup() {
-  local s
-  for s in ${stages[@]+"${stages[@]}"}; do
-    [[ -n "$s" && -d "$s" ]] && rm -rf -- "$s"
-  done
-  rmdir -- "$lock" 2>/dev/null || true
+  local s l
+  for s in ${stages[@]+"${stages[@]}"}; do [[ -n "$s" && -d "$s" ]] && rm -rf -- "$s"; done
+  for l in ${locks[@]+"${locks[@]}"}; do rmdir -- "$l" 2>/dev/null || true; done
 }
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
+
+acquire_lock() {
+  local lock="$1"
+  mkdir -- "$lock" 2>/dev/null || die "Installation locked: $lock (if interrupted, verify no installer is running before removing it)"
+  locks+=("$lock")
+}
 
 STAGE_DIR=''
 new_stage_in() {
@@ -318,50 +424,169 @@ atomic_replace_entry() {
   fi
 }
 
-if $antigravity; then
-  python_bin="$(command -v python3)"
-  opencode_bin="$(command -v opencode || true)"
-  if [[ -z "$opencode_bin" ]]; then
-    for candidate in \
-      "$HOME/.opencode/bin/opencode" \
-      "$HOME/.local/bin/opencode" \
-      "$HOME/.bun/bin/opencode" \
-      "/opt/homebrew/bin/opencode" \
-      "/usr/local/bin/opencode"; do
-      if [[ -x "$candidate" ]]; then opencode_bin="$candidate"; break; fi
+populate_skill_dir() {
+  local src="$1" out_dir="$2" overlay_root="$3" sname="${1##*/}" extra
+  mkdir -- "$out_dir"
+  cp -R -- "$src/." "$out_dir/"
+  if [[ -n "$overlay_root" && -d "$overlay_root/$sname" ]]; then
+    for extra in "$overlay_root/$sname"/*; do
+      [[ -e "$extra" && "${extra##*/}" != "SKILL.overlay.json" ]] || continue
+      cp -R -- "$extra" "$out_dir/"
     done
+    if [[ -f "$overlay_root/$sname/SKILL.overlay.json" ]]; then
+      "$python_bin" "$shared_render_script" \
+        "$src/SKILL.md" \
+        "$overlay_root/$sname/SKILL.overlay.json" \
+        --check-name "$sname" \
+        --output "$out_dir/SKILL.md"
+    fi
   fi
+}
+
+cleanup_codex_managed_in_project() {
+  local proj_dir="$1"
+  local old_mcp="$proj_dir/.agents/mcp/$mcp_name"
+  if is_managed_mcp_entry "$old_mcp"; then
+    rm -rf -- "$old_mcp"
+    printf 'Removed old MCP: %s\n' "$old_mcp"
+    rmdir -- "$proj_dir/.agents/mcp" 2>/dev/null || true
+  fi
+  local codex_cfg="$proj_dir/.codex/config.toml"
+  if [[ -f "$codex_cfg" && -f "$shared_codex_cfg_script" ]] && command -v python3 >/dev/null 2>&1; then
+    local status
+    status="$(python3 "$shared_codex_cfg_script" remove "$codex_cfg")"
+    if [[ "$status" == "removed_block" || "$status" == "removed_file" ]]; then
+      printf 'Removed Codex MCP config block from: %s\n' "$codex_cfg"
+      rmdir -- "$proj_dir/.codex" 2>/dev/null || true
+    fi
+  fi
+}
+
+cleanup_antigravity_managed_in_project() {
+  local proj_dir="$1"
+  local old_plugin="$proj_dir/.agents/plugins/$plugin_name"
+  if is_managed_plugin_entry "$old_plugin"; then
+    rm -rf -- "$old_plugin"
+    printf 'Removed old plugin: %s\n' "$old_plugin"
+    rmdir -- "$proj_dir/.agents/plugins" 2>/dev/null || true
+  fi
+}
+
+init_project_models_config() {
+  local proj_dir="$1"
+  local proj_models="$proj_dir/.agents/xz-agent-skills-models.json"
+  if [[ -f "$shared_models_local" ]]; then
+    cp -- "$shared_models_local" "$proj_models"
+    printf 'Written project models config: %s\n' "$proj_models"
+  fi
+}
+
+install_skills_into_dir() {
+  local target_dir="$1" allow_unmanaged="$2" overlay_root="$3" local_stage src name target
+  new_stage_in "$target_dir"
+  local_stage="$STAGE_DIR"
+
+  for src in "${sources[@]}"; do
+    name="${src##*/}"
+    populate_skill_dir "$src" "$local_stage/$name" "$overlay_root"
+    printf 'xz-agent-skills:%s\n' "$name" > "$local_stage/$name/.xz-agent-skills-managed"
+  done
+
+  for src in "${sources[@]}"; do
+    name="${src##*/}"
+    target="$target_dir/$name"
+    if [[ -L "$target" ]]; then
+      rm -- "$target"
+      mv -- "$local_stage/$name" "$target"
+      printf 'Replaced symlink with copy: %s\n' "$target"
+    elif [[ -d "$target" ]]; then
+      if [[ "$allow_unmanaged" != "true" ]] && ! is_managed_skill_entry "$target"; then
+        die "Unmanaged destination: $target"
+      fi
+      if diff -qr -- "$local_stage/$name" "$target" >/dev/null; then
+        printf 'Unchanged: %s\n' "$target"
+      else
+        atomic_replace_entry "$local_stage/$name" "$target" "$local_stage/.previous/$name"
+        printf 'Updated: %s\n' "$target"
+      fi
+    elif [[ -e "$target" ]]; then
+      [[ "$allow_unmanaged" == "true" ]] || die "Unmanaged destination: $target"
+      atomic_replace_entry "$local_stage/$name" "$target" "$local_stage/.previous/$name"
+      printf 'Updated: %s\n' "$target"
+    else
+      mv -- "$local_stage/$name" "$target"
+      printf 'Installed: %s\n' "$target"
+    fi
+  done
+
+  for installed in "$target_dir"/*; do
+    [[ -e "$installed" || -L "$installed" ]] || continue
+    name="${installed##*/}"
+    [[ -d "$source_dir/$name" ]] && continue
+    if is_managed_skill_entry "$installed"; then
+      rm -rf -- "$installed"
+      printf 'Removed: %s\n' "$installed"
+    fi
+  done
+}
+
+install_shared_mcp_at() {
+  local parent_dir="$1" target="$1/$mcp_name" local_stage stage_mcp
+  mkdir -p -- "$parent_dir"
+  new_stage_in "$parent_dir"
+  local_stage="$STAGE_DIR"
+  stage_mcp="$local_stage/$mcp_name"
+  mkdir -- "$stage_mcp"
+  cp -- "$shared_mcp_script" "$stage_mcp/opencode_mcp.py"
+  cp -- "$shared_wait_script" "$stage_mcp/wait_job.py"
+  chmod +x "$stage_mcp/opencode_mcp.py" "$stage_mcp/wait_job.py"
+  printf 'xz-agent-skills:mcp:%s\n' "$mcp_name" > "$stage_mcp/.xz-agent-skills-managed"
+
+  if [[ -L "$target" ]]; then
+    rm -- "$target"
+    mv -- "$stage_mcp" "$target"
+    printf 'Replaced symlink with copy: %s\n' "$target"
+  elif [[ -d "$target" ]]; then
+    is_managed_mcp_entry "$target" || die "Unmanaged destination: $target"
+    if diff -qr -- "$stage_mcp" "$target" >/dev/null; then
+      printf 'Unchanged: %s (mcp)\n' "$target"
+    else
+      atomic_replace_entry "$stage_mcp" "$target" "$local_stage/.previous/$mcp_name"
+      printf 'Updated: %s (mcp)\n' "$target"
+    fi
+  elif [[ -e "$target" ]]; then
+    die "Unmanaged destination: $target"
+  else
+    mv -- "$stage_mcp" "$target"
+    printf 'Installed: %s (mcp)\n' "$target"
+  fi
+}
+
+if [[ "$mode" == "antigravity" ]]; then
+  acquire_lock "$prefix/.install-lock"
 
   build_plugin_into() {
-    local stage_plugin="$1" final_plugin="$2" src sname extra
+    local stage_plugin="$1" final_plugin="$2" src
     mkdir -p -- "$stage_plugin/skills" "$stage_plugin/mcp"
     cp -- "$special_plugin_json" "$stage_plugin/plugin.json"
-    cp -- "$special_mcp_script" "$stage_plugin/mcp/opencode_mcp.py"
-    cp -- "$special_wait_script" "$stage_plugin/mcp/wait_job.py"
-    chmod +x "$stage_plugin/mcp/opencode_mcp.py" "$stage_plugin/mcp/wait_job.py"
+    cp -- "$antigravity_codex_mcp_script" "$stage_plugin/mcp/codex_mcp.py"
+    cp -- "$shared_mcp_script" "$stage_plugin/mcp/opencode_mcp.py"
+    cp -- "$shared_wait_script" "$stage_plugin/mcp/wait_job.py"
+    chmod +x "$stage_plugin/mcp/codex_mcp.py" "$stage_plugin/mcp/opencode_mcp.py" "$stage_plugin/mcp/wait_job.py"
     for src in "${sources[@]}"; do
-      sname="${src##*/}"
-      mkdir -- "$stage_plugin/skills/$sname"
-      cp -R -- "$src/." "$stage_plugin/skills/$sname/"
-      if [[ -d "$special_dir/$sname" ]]; then
-        for extra in "$special_dir/$sname"/*; do
-          [[ -e "$extra" && "${extra##*/}" != "SKILL.overlay.json" ]] || continue
-          cp -R -- "$extra" "$stage_plugin/skills/$sname/"
-        done
-        if [[ -f "$special_dir/$sname/SKILL.overlay.json" ]]; then
-          "$python_bin" "$special_render_script" \
-            "$src/SKILL.md" \
-            "$special_dir/$sname/SKILL.overlay.json" \
-            --check-name "$sname" \
-            --output "$stage_plugin/skills/$sname/SKILL.md"
-        fi
-      fi
+      populate_skill_dir "$src" "$stage_plugin/skills/${src##*/}" "$special_dir"
     done
-    "$python_bin" - "$stage_plugin/mcp_config.json" "$python_bin" "$final_plugin/mcp/opencode_mcp.py" "$opencode_bin" <<'PY'
+    "$python_bin" - "$stage_plugin/mcp_config.json" "$python_bin" "$final_plugin/mcp/codex_mcp.py" "$codex_bin" "$final_plugin/mcp/opencode_mcp.py" "$opencode_bin" <<'PY'
 import json, sys
-out_path, python_bin, script_path, opencode_bin = sys.argv[1:5]
-args = [script_path] + (["--opencode-bin", opencode_bin] if opencode_bin else [])
-config = {"mcpServers": {"xz-agent-skills-opencode": {"command": python_bin, "args": args}}}
+out_path, python_bin, codex_script, codex_bin, opencode_script, opencode_bin = sys.argv[1:7]
+codex_args = [codex_script] + (["--codex-bin", codex_bin] if codex_bin else [])
+opencode_args = [opencode_script] + (["--opencode-bin", opencode_bin] if opencode_bin else [])
+config = {
+    "mcpServers": {
+        "xz-agent-skills-codex": {"command": python_bin, "args": codex_args},
+        "xz-agent-skills-opencode": {"command": python_bin, "args": opencode_args},
+    }
+}
 with open(out_path, "w", encoding="utf-8") as fh:
     json.dump(config, fh, ensure_ascii=False, indent=2)
     fh.write("\n")
@@ -372,7 +597,6 @@ PY
   install_plugin_at() {
     local parent_dir="$1" allow_unmanaged="$2" report_skills="$3"
     local target="$parent_dir/$plugin_name" local_stage stage_plugin
-
     new_stage_in "$parent_dir"
     local_stage="$STAGE_DIR"
     stage_plugin="$local_stage/$plugin_name"
@@ -446,6 +670,7 @@ PY
       done
       rmdir -- "$old_skills_dir" 2>/dev/null || true
     fi
+    cleanup_codex_managed_in_project "$proj_dir"
   done
 
   for plugins_target_dir in ${resolved_target_dirs[@]+"${resolved_target_dirs[@]}"}; do
@@ -453,84 +678,54 @@ PY
   done
 
   for proj_dir in ${resolved_proj_dirs[@]+"${resolved_proj_dirs[@]}"}; do
-    proj_models="$proj_dir/.agents/xz-agent-skills-models.json"
-    if [[ -f "$proj_models" ]]; then
-      printf 'Preserved project models config: %s\n' "$proj_models"
-    elif [[ -f "$special_models_local" ]]; then
-      cp -- "$special_models_local" "$proj_models"
-      printf 'Initialized project models config: %s\n' "$proj_models"
-    else
-      printf 'Note: create %s (see special/antigravity/models.example.json) to configure default models\n' "$proj_models"
-    fi
+    init_project_models_config "$proj_dir"
   done
 
   printf 'Plugin available at %s\n' "$destination/$plugin_name"
   exit 0
 fi
 
-install_skills_into_dir() {
-  local target_dir="$1" allow_unmanaged="$2" local_stage src name target
-  new_stage_in "$target_dir"
-  local_stage="$STAGE_DIR"
+if [[ "$mode" == "codex" ]]; then
+  for idx in "${!resolved_proj_dirs[@]}"; do
+    proj_dir="${resolved_proj_dirs[$idx]}"
+    skills_target_dir="${resolved_target_dirs[$idx]}"
+    acquire_lock "$proj_dir/.agents/.install-lock"
+    cleanup_antigravity_managed_in_project "$proj_dir"
+    install_skills_into_dir "$skills_target_dir" "false" "$special_dir"
+    install_shared_mcp_at "$proj_dir/.agents/mcp"
 
-  for src in "${sources[@]}"; do
-    name="${src##*/}"
-    mkdir -- "$local_stage/$name"
-    cp -R -- "$src/." "$local_stage/$name/"
-    printf 'xz-agent-skills:%s\n' "$name" > "$local_stage/$name/.xz-agent-skills-managed"
-  done
+    mcp_script_path="$proj_dir/.agents/mcp/$mcp_name/opencode_mcp.py"
+    codex_cfg="$proj_dir/.codex/config.toml"
+    cfg_status="$("$python_bin" "$shared_codex_cfg_script" upsert "$codex_cfg" \
+      --python-bin "$python_bin" \
+      --script-path "$mcp_script_path" \
+      --opencode-bin "$opencode_bin")"
+    printf 'Codex MCP config (%s): %s\n' "$cfg_status" "$codex_cfg"
 
-  for src in "${sources[@]}"; do
-    name="${src##*/}"
-    target="$target_dir/$name"
-    if [[ -L "$target" ]]; then
-      rm -- "$target"
-      mv -- "$local_stage/$name" "$target"
-      printf 'Replaced symlink with copy: %s\n' "$target"
-    elif [[ -d "$target" ]]; then
-      if [[ "$allow_unmanaged" != "true" ]] && ! is_managed_skill_entry "$target"; then
-        die "Unmanaged destination: $target"
-      fi
-      if diff -qr -- "$local_stage/$name" "$target" >/dev/null; then
-        printf 'Unchanged: %s\n' "$target"
-      else
-        atomic_replace_entry "$local_stage/$name" "$target" "$local_stage/.previous/$name"
-        printf 'Updated: %s\n' "$target"
-      fi
-    elif [[ -e "$target" ]]; then
-      [[ "$allow_unmanaged" == "true" ]] || die "Unmanaged destination: $target"
-      atomic_replace_entry "$local_stage/$name" "$target" "$local_stage/.previous/$name"
-      printf 'Updated: %s\n' "$target"
+    proj_worker="$proj_dir/.codex/agents/worker.toml"
+    mkdir -p -- "$proj_dir/.codex/agents"
+    if [[ -f "$codex_worker_local" ]]; then
+      cp -- "$codex_worker_local" "$proj_worker"
     else
-      mv -- "$local_stage/$name" "$target"
-      printf 'Installed: %s\n' "$target"
+      cp -- "$codex_worker_default" "$proj_worker"
     fi
-  done
+    printf 'Written project Codex worker config: %s\n' "$proj_worker"
 
-  for installed in "$target_dir"/*; do
-    [[ -e "$installed" || -L "$installed" ]] || continue
-    name="${installed##*/}"
-    [[ -d "$source_dir/$name" ]] && continue
-    if is_managed_skill_entry "$installed"; then
-      rm -rf -- "$installed"
-      printf 'Removed: %s\n' "$installed"
-    fi
+    init_project_models_config "$proj_dir"
   done
-}
+  exit 0
+fi
 
-install_skills_into_dir "$destination" "true"
+acquire_lock "$prefix/.install-lock"
+install_skills_into_dir "$destination" "true" ""
 
 for proj_dir in ${resolved_proj_dirs[@]+"${resolved_proj_dirs[@]}"}; do
-  old_plugin_entry="$proj_dir/.agents/plugins/$plugin_name"
-  if is_managed_plugin_entry "$old_plugin_entry"; then
-    rm -rf -- "$old_plugin_entry"
-    printf 'Removed old plugin: %s\n' "$old_plugin_entry"
-    rmdir -- "$proj_dir/.agents/plugins" 2>/dev/null || true
-  fi
+  cleanup_antigravity_managed_in_project "$proj_dir"
+  cleanup_codex_managed_in_project "$proj_dir"
 done
 
 for skills_target_dir in ${resolved_target_dirs[@]+"${resolved_target_dirs[@]}"}; do
-  install_skills_into_dir "$skills_target_dir" "false"
+  install_skills_into_dir "$skills_target_dir" "false" ""
 done
 
 printf 'Skills available at %s\n' "$destination"

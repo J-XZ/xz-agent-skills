@@ -1,0 +1,12 @@
+[package]
+name = "codex-watch"
+version = "0.1.0"
+edition = "2021"
+description = "Stream and format headless Codex CLI events.jsonl logs locally or over SSH"
+
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = true
+strip = true

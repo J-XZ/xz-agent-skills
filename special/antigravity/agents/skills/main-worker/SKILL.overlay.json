@@ -3,17 +3,17 @@
     {
       "op": "replace",
       "old": "description: 成本分层调度与验收：主代理拆解、核实与裁决，廉价执行者按步实现和测试，中档审核者独立核查；含核心规则。用户要求\"拆分任务\"\"调度子代理\"\"一个做一个审\"\"交叉审核\"或需独立审核时使用。\ncompatibility: 需要宿主支持子代理及独立审核上下文。\n---\n\n# 主代理调度与验收\n\n开始前确认宿主支持子代理、独立审核上下文及取得最终回报；缺失时报告阻塞。",
-      "new": "description: Antigravity 主代理按成本分层通过 OpenCode MCP 调度与验收：主代理拆解、核实与裁决，廉价执行者按步实现和测试，中档审核者独立核查；含核心规则。用户要求\"拆分任务\"\"调度子代理\"\"一个做一个审\"\"交叉审核\"或需独立审核时使用。\ncompatibility: 需要启用本插件附带的 xz-agent-skills-opencode MCP 服务（宿主在沙箱外运行 OpenCode v2 CLI），并已配置所选模型的访问权限。\n---\n\n# 主代理调度与验收\n\nAntigravity 担任主代理，通过 `xz-agent-skills-opencode` MCP 工具调度独立 OpenCode v2 会话；所需 MCP 工具缺失时报告阻塞。"
+      "new": "description: Antigravity 主代理按成本分层调度与验收：主代理拆解、核实与裁决，通过 Codex 无头模式 MCP 驱动执行者按步实现和测试，通过 OpenCode MCP 驱动审核者独立核查；含核心规则。用户要求\"拆分任务\"\"调度子代理\"\"一个做一个审\"\"交叉审核\"或需独立审核时使用。\ncompatibility: 需要启用本插件附带的 xz-agent-skills-codex（无头 Codex CLI）与 xz-agent-skills-opencode（OpenCode v2 CLI）MCP 服务，并已配置所选模型的访问权限。\n---\n\n# 主代理调度与验收\n\nAntigravity 担任主代理：执行者通过 `xz-agent-skills-codex` MCP 调度无头模式 Codex CLI 会话，审核者通过 `xz-agent-skills-opencode` MCP 调度独立 OpenCode v2 会话；所需 MCP 工具缺失时报告阻塞。"
     },
     {
       "op": "replace",
       "old": "| 执行者 | 子代理 `worker` | 忠实按方案读代码、实现、运行实验和测试、整理数据、清理脚手架 |\n| 审核者 | 子代理 `reviewer` | 只读核查差异、关键证据和结论，可写审核报告 |",
-      "new": "| 执行者 | OpenCode 执行会话 | 忠实按方案读代码、实现、运行实验和测试、整理数据、清理脚手架 |\n| 审核者 | OpenCode 审核会话 | 只读核查差异、关键证据和结论，可写审核报告 |"
+      "new": "| 执行者 | Codex 无头会话（`codex_run`） | 忠实按方案读代码、实现、运行实验和测试、整理数据、清理脚手架 |\n| 审核者 | OpenCode 审核会话（`opencode_run`） | 只读核查差异、关键证据和结论，可写审核报告 |"
     },
     {
       "op": "replace",
       "old": "- 模型由客户端配置的 `worker`、`reviewer` 决定；缺失时用默认子代理并告知成本分层未生效。首次派发后核对宿主所示实际模型，不符时告知用户；用户指定模型时遵守。\n- 执行者受阻时先拆小或补指导重派，仍无进展才交主代理。**极难问题**（重派仍卡或证据矛盾、跨模块取舍、需求歧义、不可逆/高风险决定）由主代理定方案或接口约定，验证与实现仍交执行者并经过审核。\n- 子代理不再次委派。",
-      "new": "- 执行者受阻时先拆小或补指导重派，仍无进展才交主代理。**极难问题**（重派仍卡或证据矛盾、跨模块取舍、需求歧义、不可逆/高风险决定）由主代理定方案或接口约定，验证与实现仍交执行者并经过审核。\n- 子代理不再次委派。\n\n## OpenCode MCP 委派\n\n默认模型在目标项目的 `<project>/.agents/xz-agent-skills-models.json` 中按 `worker` / `reviewer` 配置（格式 `provider/model#variant`，可附带可选 `agent`）。默认不传 `model`，由 MCP 从 `workdir` 向上查找该文件自动解析；仅用户临时指定模型时显式传 `model`。配置缺失或模型不可用按 MCP 报错阻塞汇报。\n\n一律通过 `opencode_run`、`opencode_status`、`opencode_stop`、`opencode_list_jobs` 调度，不直接在终端运行 `opencode`。\n\n- 传入 `role`（`worker`/`reviewer`）、`workdir`（项目绝对路径）、`handoff_file`（交接单绝对路径）；仅需覆盖项目默认配置时传 `model` 或 `agent`。\n- 交接单写明角色、禁再委派及所需 skill 绝对路径。审核者仅可写指定审核报告，首次派发只收交接单和证据路径；MCP 返回非空 `workdir_changes_during_review` 立即视为越权阻塞。\n- **每步默认新建会话**（不传 `session_id`），仅同一步骤补报、返修或审核复核时传 `session_id` 续接。"
+      "new": "- 执行者受阻时先拆小或补指导重派，仍无进展才交主代理。**极难问题**（重派仍卡或证据矛盾、跨模块取舍、需求歧义、不可逆/高风险决定）由主代理定方案或接口约定，验证与实现仍交执行者并经过审核。\n- 子代理不再次委派。\n\n## Codex + OpenCode 双 MCP 委派\n\n默认模型配置：执行者默认直接使用本地已订阅的 Codex CLI 官方模型（默认 `gpt-6.2-sol`、`reasoning_effort: \"high\"`），可在目标项目的 `<project>/.agents/xz-agent-skills-models.json` 中通过 `worker` 按需覆写；审核者仅在认真模式下从同一文件的 `reviewer` 读取 OpenCode 模型（`provider/model#variant`，可附带可选 `agent`）。默认不传 `model`，由对应 MCP 自动解析；仅用户临时指定模型时显式传参。配置缺失、订阅不可用或模型不匹配按 MCP 报错阻塞汇报。\n\n- **执行者（Codex 无头 MCP）**：一律通过 `codex_run`、`codex_status`、`codex_stop`、`codex_list_jobs` 调度，不直接在终端运行 `codex`。传入 `workdir`（项目绝对路径）、`handoff_file`（交接单绝对路径），默认 `sandbox: \"workspace-write\"`；支持并发派发多个独立执行者作业。\n- **审核者（OpenCode MCP，仅认真模式）**：仅在用户明确开启“认真模式”时通过 `opencode_run`（`role: \"reviewer\"`）、`opencode_status`、`opencode_stop`、`opencode_list_jobs` 调度，不直接在终端运行 `opencode`；默认模式不调用也不要求 `opencode_*` 就绪。审核者仅可写指定审核报告，首次派发只收交接单和证据路径；MCP 返回非空 `workdir_changes_during_review` 立即视为越权阻塞。\n- 交接单写明角色、禁再委派及所需 skill 绝对路径。\n- **每步默认新建会话**（不传 `session_id`），仅同一步骤补报、返修或审核复核时传 `session_id` 续接。"
     },
     {
       "op": "replace",
@@ -33,17 +33,17 @@
     {
       "op": "replace",
       "old": "STEPS 写到执行者无需设计决策，并明示严禁擅自扩范围或改设计、遇困难决策回报 `BLOCKED`。LOAD 均含 `work-rules`；排障加 `debug`，性能加 `perf-evidence` 指定参考文档，实验平台加 `labsafe`（不能按名加载时给 `SKILL.md` 绝对路径）。\n\n子代理完成后台工作后先写完 `REPORT`，再通过宿主回报状态或结论、报告路径；未完成回报 `BLOCKED` 及原因。执行者回报格式：",
-      "new": "STEPS 写到执行者无需设计决策，并明示严禁擅自扩范围或改设计、遇困难决策回报 `BLOCKED`。LOAD 均含 `work-rules`；排障加 `debug`，性能加 `perf-evidence` 指定参考文档，实验平台加 `labsafe`。插件模式下 OpenCode 不扫描 `.agents/plugins/`，默认直接传插件内对应 `SKILL.md` 及参考文档绝对路径。\n\nOpenCode 先写完 `REPORT`，再在最终回复输出结构化摘要；未完成输出 `BLOCKED` 及原因。执行者回复格式："
+      "new": "STEPS 写到执行者无需设计决策，并明示严禁擅自扩范围或改设计、遇困难决策回报 `BLOCKED`。LOAD 均含 `work-rules`；排障加 `debug`，性能加 `perf-evidence` 指定参考文档，实验平台加 `labsafe`。插件模式下 Codex/OpenCode 均不扫描 `.agents/plugins/`，默认直接传插件内对应 `SKILL.md` 及参考文档绝对路径。\n\n执行者与审核者先写完 `REPORT`，再在最终回复输出结构化摘要；未完成输出 `BLOCKED` 及原因。执行者回复格式："
     },
     {
       "op": "replace",
       "old": "同一会话一次只跑一个步骤；普通补充汇总至本步验收后复用，仅必须立即纠偏时运行中发送并指明替换项；更换执行者前确认旧执行已结束并释放共享资源。",
-      "new": "同一作业一次只跑一个步骤；OpenCode 单次运行中无法注入新指令，运行中补充先汇总留待同一步骤返修/补报时用 `session_id` 续接，新步骤则新建会话；必须立即纠偏时先 `opencode_stop` 确认停止再重派。"
+      "new": "同一作业一次只跑一个步骤；无头 Codex 与 OpenCode 单次运行中均无法注入新指令，运行中补充先汇总留待同一步骤返修/补报时用 `session_id` 续接，新步骤则新建会话；必须立即纠偏时先调用 `codex_stop` / `opencode_stop` 确认停止再重派。"
     },
     {
       "op": "replace",
       "old": "- 维护在途台账（步骤、角色、会话、状态），派发、重派和交付前与宿主列表核对。\n- 被取代、取消或验收的会话不再承担该工作；仍在运行的用宿主机制或“停止并回报”结束，无法停止时不再复用并在交付中列出。交付前所有子代理均已结束或列出。\n- 用宿主完成通知、原生等待或同步调用取结束信号（启动回执、进度和文件出现不算结束）。等待期间只做独立工作，无独立工作或名额满时进入宿主等待；禁 `sleep` 或轮询报告路径。\n- 结束后结合状态、退出码、报告与核实后的原始证据验收；回报不全时向原会话补报一次，仍不全按 `BLOCKED` 处理。未收结束信号时继续等待；报错、超时或通知丢失时核对一次状态，确认旧执行停止再有限重试，无法确认则报告阻塞。",
-      "new": "- 维护在途台账（步骤、角色、`job_id`、`session_id`、状态），派发、重派和交付前调用 `opencode_list_jobs` 核对无遗留运行作业。\n- **事件唤醒 + 20 分钟低频巡检**（禁高频轮询与 `sleep`）：\n  - `opencode_run` 默认等待 25 秒，短任务直接返回验收。\n  - 返回 `running` 时立即用 `run_command`（默认沙箱、`WaitMsBeforeAsync: 500`、`NotificationTimeoutSeconds: 1200`）启动 `wait_command` 后处理独立工作或结束轮次等通知；`wait_command` 退出唤醒后调用 `opencode_status(wait_seconds=0)` 验收。\n  - 达 20 分钟仍运行则静默查一次 `opencode_status(wait_seconds=0)`：无 `errors` 且有进展或在合理耗时内时**不打扰**，保留 `wait_command` 并设 `schedule(DurationSeconds=1200, TimerCondition=\"any\")` 后结束轮次；确认报错或明显卡死再 `opencode_stop` 接管。\n  - 极端环境 `wait_command` 不可用时退回每 20 分钟一次 `schedule(DurationSeconds=1200)`。\n- 被取代或取消时调用 `opencode_stop` 确认停止再重派；状态不明标 `BLOCKED` 并在交付中列出。\n- 每次 MCP 返回优先看 `needs_attention`、`attention_reasons` 与 `detected_outcome`；连续两轮无进展、报错、回报 `BLOCKED`、`CHANGES_REQUIRED`、审核越权或缺少状态行时立即接管。\n- 结合 MCP 摘要（`exit_code`、`session_id`、`model_requested`、`detected_outcome`、`assistant_text`、`errors`、`stderr_tail`）与 `REPORT` 验收，按需读 `events_path` / `stderr_path`；缺项时传同 `session_id` 补报一次，仍不全按 `BLOCKED` 处理。"
+      "new": "- 维护在途台账（步骤、角色、MCP 类型、`job_id`、`session_id`、状态），派发、重派和交付前调用 `codex_list_jobs`（认真模式同时调用 `opencode_list_jobs`）核对无遗留运行作业。\n- **纯异步并发 + 零轮询事件驱动（对主代理 token 友好，不预设任务耗时，禁定期轮询与 `sleep`）**：\n  - `codex_run` 与 `opencode_run` 始终异步立即返回精简回执（`job_id`、`done_path`、`wait_command`），支持同时派发多个互不冲突的后台执行者与审核者并发运行。\n  - 需等待完成时，单作业直接后台运行返回的 `wait_command`；多作业或跨 Codex/OpenCode 并发时用单条命令 `python3 <wait_job.py> --done-file <done_1> --done-file <done_2>`（默认任一完成即唤醒便于流水线接力，批量汇合加 `--all` 减少主代理唤醒轮次），无需读取 MCP 或等待脚本源码，前台自由推进其他工作或静待完成事件。\n  - 收到完成事件（`wait_job.py` 退出或 MCP `notifications/message` 推送）后，仅调用一次 `codex_status` / `opencode_status` 验收；运行中不主动反复查状态。\n- 被取代或取消时调用 `codex_stop` / `opencode_stop` 确认停止再重派；状态不明标 `BLOCKED` 并在交付中列出。\n- 每次 MCP 返回优先看 `needs_attention`、`attention_reasons` 与 `detected_outcome`；连续两轮无进展、报错、回报 `BLOCKED`、`CHANGES_REQUIRED`、审核越权或缺少状态行时立即接管。\n- 结合 MCP 摘要（`exit_code`、`session_id`、`model_requested`、`detected_outcome`、`assistant_text`、`errors`、`stderr_tail`）与 `REPORT` 验收，按需读 `events_path` / `stderr_path`；缺项时传同 `session_id` 补报一次，仍不全按 `BLOCKED` 处理。"
     }
   ]
 }
